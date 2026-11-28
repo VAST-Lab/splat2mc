@@ -17,7 +17,14 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from export_splat_mesh import bake_splat_to_lowpoly
-from mesh_bake_utils import render_mesh_icon, write_bedrock_polymesh_geo, write_binary_fbx
+from mesh_bake_utils import (
+    build_gem_mer_map,
+    render_mesh_icon,
+    save_rgb_png,
+    write_bedrock_polymesh_geo,
+    write_binary_fbx,
+    write_texture_set_json,
+)
 from pack_utils import (
     discover_source_plys,
     format_ply_display_name,
@@ -28,6 +35,7 @@ from pack_utils import (
     write_catalog_item_json,
     write_install_cmd,
     write_json,
+    write_mesh_display_client_assets,
     write_variant_entity_behavior_json,
 )
 
@@ -41,38 +49,38 @@ MESH_SETTINGS = {
     "pack_dir": "bedrock/02_SplatMesh_Pack",
     "bp_name": "SplatMesh_BP",
     "rp_name": "SplatMesh_RP",
-    "default_tiers": ["med"],  # Default to 14k-tri Medium TSDF bake per PLY gem
+    "default_tiers": ["med"],  # Default to 16k-tri Medium TSDF bake per PLY gem
     "target_size": 24.0,
     "smooth_iters": 1,
-    "grid_res": 216,
-    "n_views": 42,
-    "view_res": 512,
+    "grid_res": 240,
+    "n_views": 48,
+    "view_res": 768,
     "icon_res": 128,
 }
 
 MESH_TIERS = [
     {
         "key": "low",
-        "label": "Low: 6k tris",
-        "tris": 6000,
+        "label": "Low: 8k tris",
+        "tris": 8000,
         "atlas_res": 1024,
-        "description": "Low (6,000 tris @ 1024px multi-view bake)",
+        "description": "Low (8,000 tris @ 1024px multi-view bake)",
         "is_primary": False,
     },
     {
         "key": "med",
-        "label": "Med: 14k tris",
-        "tris": 14000,
+        "label": "Med: 16k tris",
+        "tris": 16000,
         "atlas_res": 2048,
-        "description": "Medium (14,000 tris @ 2048px multi-view bake, recommended)",
+        "description": "Medium (16,000 tris @ 2048px multi-view bake, recommended)",
         "is_primary": True,
     },
     {
         "key": "high",
-        "label": "High: 24k tris",
-        "tris": 24000,
+        "label": "High: 26k tris",
+        "tris": 26000,
         "atlas_res": 4096,
-        "description": "High (24,000 tris @ 4096px multi-view bake, high polycount)",
+        "description": "High (26,000 tris @ 4096px multi-view bake, high polycount)",
         "is_primary": False,
     },
 ]
@@ -84,11 +92,13 @@ def build_mesh_pack(
     tiers: list[dict] | None = None,
     include_high_poly: bool = False,
     bake_normals: bool = False,
+    bake_pbr: bool = True,
     smooth_iters: int = MESH_SETTINGS["smooth_iters"],
     save_fbx: bool = False,
     fbx_out_dir: Path | None = None,
 ) -> list[dict]:
     t0 = time.time()
+    use_pbr = bool(bake_pbr or bake_normals)
     src = source_dir if source_dir is not None else (repo_root / MESH_SETTINGS["source_dir"])
     fbx_export_dir = fbx_out_dir if fbx_out_dir is not None else (repo_root / MESH_SETTINGS["fbx_out_dir"])
 
@@ -104,6 +114,7 @@ def build_mesh_pack(
     ply_files = discover_source_plys(
         src,
         fallback_files=[repo_root / "Example1.ply", repo_root / "Example2.ply"],
+        fallback_dirs=[repo_root / "gem_files", repo_root / "source"],
     )
 
     pack_dir = repo_root / MESH_SETTINGS["pack_dir"]
@@ -115,7 +126,7 @@ def build_mesh_pack(
     print(
         f"\n=== Building Pack 02: 02_SplatMesh_Pack "
         f"({len(ply_files)} PLYs x {len(active_tiers)} tier(s): {[t['key'] for t in active_tiers]}, "
-        f"normals={'on' if bake_normals else 'off'}) ==="
+        f"pbr={'on' if use_pbr else 'off'}) ==="
     )
 
     reset_pack_directory(
@@ -152,6 +163,7 @@ def build_mesh_pack(
         for v in ply_variants:
             i = v["idx"]
             vt0 = time.time()
+            aux: dict = {}
             low_mesh, low_uv, low_fuv, diff_img, nrm_img, cached_high = bake_splat_to_lowpoly(
                 ply_path,
                 target_tris=v["tris"],
@@ -160,26 +172,26 @@ def build_mesh_pack(
                 n_views=MESH_SETTINGS["n_views"],
                 view_res=MESH_SETTINGS["view_res"],
                 grid_res=MESH_SETTINGS["grid_res"],
-                bake_normals=bake_normals,
+                bake_normals=use_pbr,
                 cached_high=cached_high,
+                out_aux=aux,
             )
 
             tex_out = rp_dir / "textures" / "entity" / f"poly_gem_tex_{i}.png"
             tex_out.parent.mkdir(parents=True, exist_ok=True)
             diff_img.save(tex_out, optimize=True)
 
-            if bake_normals and nrm_img is not None:
+            if use_pbr and nrm_img is not None:
                 nrm_out = rp_dir / "textures" / "entity" / f"poly_gem_tex_{i}_normal.png"
-                nrm_img.save(nrm_out, optimize=True)
-                write_json(
+                mer_out = rp_dir / "textures" / "entity" / f"poly_gem_tex_{i}_mer.png"
+                save_rgb_png(nrm_img, nrm_out)
+                mer_img = build_gem_mer_map(diff_img, aux["mask"], v["label"])
+                save_rgb_png(mer_img, mer_out)
+                write_texture_set_json(
                     rp_dir / "textures" / "entity" / f"poly_gem_tex_{i}.texture_set.json",
-                    {
-                        "format_version": "1.16.100",
-                        "minecraft:texture_set": {
-                            "color": f"poly_gem_tex_{i}",
-                            "normal": f"poly_gem_tex_{i}_normal",
-                        },
-                    },
+                    color_name=f"poly_gem_tex_{i}",
+                    normal_name=f"poly_gem_tex_{i}_normal",
+                    mer_name=f"poly_gem_tex_{i}_mer",
                 )
 
             write_bedrock_polymesh_geo(
@@ -284,7 +296,7 @@ def build_mesh_pack(
         ],
         "dependencies": [{"uuid": bp_uuid, "version": [1, 0, 0]}],
     }
-    if bake_normals:
+    if use_pbr:
         rp_manifest["capabilities"] = ["pbr"]
     write_json(rp_dir / "manifest.json", rp_manifest)
 
@@ -296,6 +308,7 @@ def build_mesh_pack(
         default_variant=primary_variant,
         collision_width=0.9,
         collision_height=1.2,
+        display_properties=True,
     )
 
     for v in variants:
@@ -329,80 +342,19 @@ def build_mesh_pack(
             catalog_name="PolyMesh Gem Catalog",
             variants=variants,
             include_sample_runner=False,
+            enable_display_controls=True,
         ),
         encoding="utf-8",
     )
 
-    write_json(
-        rp_dir / "materials" / "entity.material",
-        {
-            "materials": {
-                "version": "1.0.0",
-                "poly_gem_opaque:entity_alphatest": {
-                    "-defines": ["ENABLE_FOG"],
-                    "+states": ["DisableCulling"],
-                },
-            }
-        },
-    )
-
-    write_json(
-        rp_dir / "render_controllers" / "poly_gem.render_controllers.json",
-        {
-            "format_version": "1.8.0",
-            "render_controllers": {
-                "controller.render.poly_gem": {
-                    "arrays": {
-                        "geometries": {"Array.gem_geos": [f"Geometry.gem_{i}" for i in range(len(variants))]},
-                        "textures": {"Array.gem_texs": [f"Texture.gem_{i}" for i in range(len(variants))]},
-                    },
-                    "geometry": "Array.gem_geos[query.variant]",
-                    "materials": [{"*": "Material.default"}],
-                    "textures": ["Array.gem_texs[query.variant]"],
-                },
-                "controller.render.poly_gem_attachable": {
-                    "geometry": "Geometry.default",
-                    "materials": [{"*": "Material.default"}],
-                    "textures": ["Texture.default"],
-                },
-            },
-        },
-    )
-
-    tex_map = {"default": f"textures/entity/poly_gem_tex_{primary_variant}"}
-    geo_map = {"default": f"geometry.poly_gem_{primary_variant}"}
-    for v in variants:
-        i = v["idx"]
-        tex_map[f"gem_{i}"] = f"textures/entity/poly_gem_tex_{i}"
-        geo_map[f"gem_{i}"] = f"geometry.poly_gem_{i}"
-
-    write_json(
-        rp_dir / "entity" / "poly_gem.entity.json",
-        {
-            "format_version": "1.10.0",
-            "minecraft:client_entity": {
-                "description": {
-                    "identifier": "custom:poly_gem",
-                    "materials": {"default": "poly_gem_opaque"},
-                    "textures": tex_map,
-                    "geometry": geo_map,
-                    "render_controllers": ["controller.render.poly_gem"],
-                }
-            },
-        },
-    )
-
-    write_json(
-        rp_dir / "animations" / "poly_gem.animation.json",
-        {
-            "format_version": "1.8.0",
-            "animations": {
-                "animation.poly_gem.held_and_dropped": {
-                    "loop": True,
-                    "bones": {"root": {"scale": 0.45, "position": [0, 3, 0]}},
-                }
-            },
-        },
+    write_mesh_display_client_assets(
+        rp_dir=rp_dir,
+        entity_id="custom:poly_gem",
+        prefix="poly_gem",
+        tex_prefix="poly_gem_tex",
+        geo_prefix="poly_gem",
+        variant_count=len(variants),
+        primary_variant=primary_variant,
     )
 
     item_tex_data = {f"poly_gem_{v['idx']}": {"textures": f"textures/items/poly_gem_{v['idx']}"} for v in variants}
@@ -429,12 +381,13 @@ def build_mesh_pack(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build Pack 02: 02_SplatMesh_Pack from gem_files/*.ply")
-    parser.add_argument("--source-dir", type=Path, default=None, help="Directory containing .ply files (default: gem_files/)")
+    parser.add_argument("--source-dir", type=Path, default=None, help="Directory containing .ply files (default: gem_files/ or source/)")
     parser.add_argument("--tiers", type=str, default=None, help="Comma-separated tiers: low, med, high, or all")
-    parser.add_argument("--bake-normals", action="store_true", help="Also bake tangent-space normal maps (off by default)")
+    parser.add_argument("--bake-normals", action="store_true", help="Compatible alias (PBR normals+MER enabled by default)")
+    parser.add_argument("--no-pbr", action="store_true", help="Disable PBR normal & MER map baking")
     parser.add_argument("--smooth-iters", type=int, default=MESH_SETTINGS["smooth_iters"], help="Taubin smoothing passes (default: 1)")
-    parser.add_argument("--save-fbx", action="store_true", help="Also save reduced .fbx + _diffuse.png to gem_files/FBX_Output/")
-    parser.add_argument("--fbx-out-dir", type=Path, default=None, help="Output folder for --save-fbx (default: gem_files/FBX_Output/)")
+    parser.add_argument("--save-fbx", action="store_true", help="Also save reduced .fbx + _diffuse.png to gem_files/FBX_Reduced/")
+    parser.add_argument("--fbx-out-dir", type=Path, default=None, help="Output folder for --save-fbx (default: gem_files/FBX_Reduced/)")
     parser.add_argument("-y", "--yes", action="store_true", help="Non-interactive mode (use default tier: med)")
     args = parser.parse_args()
 
@@ -448,7 +401,7 @@ def main() -> None:
         selected_tiers = prompt_quality_tiers("02_SplatMesh_Pack", MESH_TIERS, MESH_SETTINGS["default_tiers"])
         if not save_fbx:
             try:
-                ans = input("Save reduced .fbx + _diffuse.png copies to gem_files/FBX_Output/? [y/N]: ").strip().lower()
+                ans = input("Save reduced .fbx + _diffuse.png copies to gem_files/FBX_Reduced/? [y/N]: ").strip().lower()
             except EOFError:
                 ans = ""
             save_fbx = ans in ("y", "yes")
@@ -458,6 +411,7 @@ def main() -> None:
         source_dir=args.source_dir,
         tiers=selected_tiers,
         bake_normals=args.bake_normals,
+        bake_pbr=not args.no_pbr,
         smooth_iters=args.smooth_iters,
         save_fbx=save_fbx,
         fbx_out_dir=args.fbx_out_dir,

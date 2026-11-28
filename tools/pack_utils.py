@@ -74,12 +74,22 @@ def format_ply_display_name(ply_path: Path) -> tuple[str, str]:
     return label, slug
 
 
-def discover_source_plys(source_dir: Path, fallback_files: list[Path] | None = None) -> list[Path]:
-    """Return sorted `.ply` files in `source_dir`, or `fallback_files` if `source_dir` has none."""
+def discover_source_plys(
+    source_dir: Path,
+    fallback_files: list[Path] | None = None,
+    fallback_dirs: list[Path] | None = None,
+) -> list[Path]:
+    """Return sorted `.ply` files in `source_dir`, falling back to `fallback_dirs` or `fallback_files`."""
     if source_dir.exists():
         found = sorted(source_dir.glob("*.ply"), key=lambda p: p.name.lower())
         if found:
             return found
+    if fallback_dirs:
+        for fdir in fallback_dirs:
+            if fdir.exists():
+                found = sorted(fdir.glob("*.ply"), key=lambda p: p.name.lower())
+                if found:
+                    return found
     if fallback_files:
         existing = [p for p in fallback_files if p.exists()]
         if existing:
@@ -215,6 +225,7 @@ def write_variant_entity_behavior_json(
     default_variant: int = 0,
     collision_width: float = 0.9,
     collision_height: float = 1.2,
+    display_properties: bool = False,
 ) -> None:
     """Write a Bedrock BP entity definition supporting `variant_count` variant events."""
     default_variant = max(0, min(variant_count - 1, default_variant))
@@ -229,17 +240,27 @@ def write_variant_entity_behavior_json(
             "remove": {"component_groups": [f"splat:variant_{j}" for j in range(variant_count) if j != i]},
         }
 
+    description: dict[str, object] = {
+        "identifier": identifier,
+        "is_spawnable": True,
+        "is_summonable": True,
+        "is_experimental": False,
+    }
+    if display_properties:
+        description["properties"] = {
+            "splat:yaw": {"type": "float", "range": [-180.0, 360.0], "default": 0.0, "client_sync": True},
+            "splat:pitch": {"type": "float", "range": [-90.0, 90.0], "default": 0.0, "client_sync": True},
+            "splat:scale": {"type": "float", "range": [0.25, 4.0], "default": 1.0, "client_sync": True},
+            "splat:spin": {"type": "bool", "default": False, "client_sync": True},
+            "splat:studio_lit": {"type": "bool", "default": False, "client_sync": True},
+        }
+
     write_json(
         out_path,
         {
-            "format_version": "1.20.0",
+            "format_version": "1.21.0" if display_properties else "1.20.0",
             "minecraft:entity": {
-                "description": {
-                    "identifier": identifier,
-                    "is_spawnable": True,
-                    "is_summonable": True,
-                    "is_experimental": False,
-                },
+                "description": description,
                 "component_groups": component_groups,
                 "components": {
                     "minecraft:variant": {"value": default_variant},
@@ -256,6 +277,107 @@ def write_variant_entity_behavior_json(
     )
 
 
+def write_mesh_display_client_assets(
+    rp_dir: Path,
+    entity_id: str,
+    prefix: str,
+    tex_prefix: str,
+    geo_prefix: str,
+    variant_count: int,
+    primary_variant: int,
+) -> None:
+    """
+    Write Bedrock RP render controllers (world PBR + studio full-bright), client entity
+    with `entity_nocull` and client-synced Molang display properties, and display animation.
+    """
+    base_rc = {
+        "arrays": {
+            "geometries": {"Array.gem_geos": [f"Geometry.gem_{i}" for i in range(variant_count)]},
+            "textures": {"Array.gem_texs": [f"Texture.gem_{i}" for i in range(variant_count)]},
+        },
+        "geometry": "Array.gem_geos[query.variant]",
+        "materials": [{"*": "Material.default"}],
+        "textures": ["Array.gem_texs[query.variant]"],
+    }
+    studio_rc = dict(base_rc)
+    studio_rc["ignore_lighting"] = True
+
+    write_json(
+        rp_dir / "render_controllers" / f"{prefix}.render_controllers.json",
+        {
+            "format_version": "1.8.0",
+            "render_controllers": {
+                f"controller.render.{prefix}": base_rc,
+                f"controller.render.{prefix}_studio": studio_rc,
+            },
+        },
+    )
+
+    tex_map = {"default": f"textures/entity/{tex_prefix}_{primary_variant}"}
+    geo_map = {"default": f"geometry.{geo_prefix}_{primary_variant}"}
+    for i in range(variant_count):
+        tex_map[f"gem_{i}"] = f"textures/entity/{tex_prefix}_{i}"
+        geo_map[f"gem_{i}"] = f"geometry.{geo_prefix}_{i}"
+
+    write_json(
+        rp_dir / "entity" / f"{prefix}.entity.json",
+        {
+            "format_version": "1.10.0",
+            "minecraft:client_entity": {
+                "description": {
+                    "identifier": entity_id,
+                    "materials": {"default": "entity_nocull"},
+                    "textures": tex_map,
+                    "geometry": geo_map,
+                    "animations": {"display": f"animation.{prefix}.display"},
+                    "scripts": {
+                        "initialize": [
+                            "v.disp_yaw = 0.0;",
+                            "v.disp_pitch = 0.0;",
+                            "v.disp_scale = 1.0;",
+                            "v.disp_spin = 0.0;",
+                            "v.tilt_lift = 0.0;",
+                            "v.disp_bob = 0.0;",
+                        ],
+                        "pre_animation": [
+                            "v.disp_yaw = query.property('splat:yaw');",
+                            "v.disp_pitch = query.property('splat:pitch');",
+                            "v.disp_scale = math.clamp(query.property('splat:scale'), 0.25, 4.0);",
+                            "v.disp_spin = query.property('splat:spin') ? math.mod(query.life_time * 24.0, 360.0) : 0.0;",
+                            "v.tilt_lift = math.abs(math.sin(v.disp_pitch)) * 4.5;",
+                            "v.disp_bob = v.tilt_lift + (query.property('splat:spin') ? (1.2 + math.sin(query.life_time * 90.0) * 0.6) : 0.0);",
+                        ],
+                        "animate": ["display"],
+                    },
+                    "render_controllers": [
+                        {f"controller.render.{prefix}": "!query.property('splat:studio_lit')"},
+                        {f"controller.render.{prefix}_studio": "query.property('splat:studio_lit')"},
+                    ],
+                }
+            },
+        },
+    )
+
+    write_json(
+        rp_dir / "animations" / f"{prefix}.animation.json",
+        {
+            "format_version": "1.8.0",
+            "animations": {
+                f"animation.{prefix}.display": {
+                    "loop": True,
+                    "bones": {
+                        "root": {"scale": "v.disp_scale"},
+                        "gem_mesh": {
+                            "rotation": ["v.disp_pitch", "v.disp_yaw + v.disp_spin", 0],
+                            "position": [0, "v.disp_bob", 0],
+                        },
+                    },
+                }
+            },
+        },
+    )
+
+
 def generate_pack_script_js(
     pack_title: str,
     pack_subtitle: str,
@@ -267,6 +389,7 @@ def generate_pack_script_js(
     catalog_name: str,
     variants: list[dict],
     include_sample_runner: bool = False,
+    enable_display_controls: bool = False,
 ) -> str:
     """
     Generate the Bedrock `@minecraft/server` + `@minecraft/server-ui` script for a pack:
@@ -276,6 +399,9 @@ def generate_pack_script_js(
     - Item giving via `/scriptevent <prefix>:items`
     - Clearing via `/scriptevent <prefix>:clear`
     - Crouch + Interact to pick up gem into item; Interact on block to place gem down
+    - When `enable_display_controls=True`: auto-face player on spawn, interactive Gem Display
+      Inspector (rotate, tilt, scale, turntable spin, studio/world lighting), gallery toggles,
+      and `/scriptevent <prefix>:display ...`
     """
     gem_names = [v["label"] for v in variants]
     slug_map = {v["slug"]: v["idx"] for v in variants}
@@ -296,11 +422,16 @@ def generate_pack_script_js(
         if include_sample_runner
         else ""
     )
-    extra_help_line = (
-        '	player.sendMessage("  §e/scriptevent sample:run §7- Stream 5,000 oriented splat particles at looked-at block");\n'
-        if include_sample_runner
-        else ""
-    )
+    extra_help_line = ""
+    if include_sample_runner:
+        extra_help_line += (
+            '	player.sendMessage("  §e/scriptevent sample:run §7- Stream 5,000 oriented splat particles at looked-at block");\n'
+        )
+    if enable_display_controls:
+        extra_help_line += (
+            '	player.sendMessage(`  §d/scriptevent ${CMD_PREFIX}:display <spin|nospin|studio|world|scale <n>|tilt <deg>|reset>`);\n'
+        )
+
     sample_helper = (
         """
 function toggleParticleStream(player) {
@@ -327,16 +458,256 @@ function toggleParticleStream(player) {
         if include_sample_runner
         else ""
     )
-    sample_menu_btn = (
-        '	form.button("§e⚡ Toggle Particle Stream (5k Splats)");\n'
-        if include_sample_runner
+
+    display_helpers = (
+        """
+const DISPLAY_SCALES = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
+const DISPLAY_TILTS = [0, 30, 45, 60, 90];
+
+function computePlayerFacingYaw(player) {
+	const rot = player.getRotation();
+	return (Math.round((((-rot.y + 180) % 360 + 360) % 360) / 45) * 45) % 360;
+}
+
+function toggleAllPlacedProperty(player, propName, labelOn, labelOff) {
+	const ents = player.dimension.getEntities({ type: ENTITY_ID });
+	if (ents.length === 0) {
+		player.onScreenDisplay.setActionBar("§7No placed gems found in this dimension.");
+		return;
+	}
+	const allOn = ents.every((e) => Boolean(e.getProperty(propName)));
+	const nextVal = !allOn;
+	for (const e of ents) {
+		e.setProperty(propName, nextVal);
+	}
+	player.dimension.playSound("block.amethyst_block.chime", player.location, { volume: 0.9, pitch: nextVal ? 1.25 : 0.9 });
+	player.onScreenDisplay.setActionBar(`${nextVal ? labelOn : labelOff} §7(${ents.length} gem(s))`);
+}
+
+function applyDisplayCommand(player, msg) {
+	const ents = player.dimension.getEntities({ type: ENTITY_ID });
+	if (ents.length === 0) {
+		player.onScreenDisplay.setActionBar("§7No placed gems found in this dimension.");
+		return;
+	}
+	const parts = msg.split(/\\s+/);
+	const sub = parts[0] ?? "";
+	if (sub === "spin") {
+		for (const e of ents) e.setProperty("splat:spin", true);
+		player.onScreenDisplay.setActionBar(`§b⟳ Turntable Spin: §aON §7(${ents.length})`);
+	} else if (sub === "nospin") {
+		for (const e of ents) e.setProperty("splat:spin", false);
+		player.onScreenDisplay.setActionBar(`§b⟳ Turntable Spin: §7OFF §7(${ents.length})`);
+	} else if (sub === "studio") {
+		for (const e of ents) e.setProperty("splat:studio_lit", true);
+		player.onScreenDisplay.setActionBar(`§e☀ Studio Lighting: §aON §7(${ents.length})`);
+	} else if (sub === "world") {
+		for (const e of ents) e.setProperty("splat:studio_lit", false);
+		player.onScreenDisplay.setActionBar(`§b☀ World Lighting: §aON §7(${ents.length})`);
+	} else if (sub === "reset") {
+		for (const e of ents) {
+			e.setProperty("splat:yaw", 0.0);
+			e.setProperty("splat:pitch", 0.0);
+			e.setProperty("splat:scale", 1.0);
+			e.setProperty("splat:spin", false);
+			e.setProperty("splat:studio_lit", false);
+		}
+		player.onScreenDisplay.setActionBar(`§a↺ Reset pose for ${ents.length} gem(s)`);
+	} else if (sub === "scale" && parts.length >= 2) {
+		const val = parseFloat(parts[1]);
+		if (Number.isNaN(val)) {
+			player.sendMessage("§cUsage: /scriptevent " + CMD_PREFIX + ":display scale <0.25..4.0>");
+			return;
+		}
+		const clamped = Math.max(0.25, Math.min(4.0, val));
+		for (const e of ents) e.setProperty("splat:scale", clamped);
+		player.onScreenDisplay.setActionBar(`§a⤢ Scale set to ${clamped.toFixed(2)}× (${ents.length})`);
+	} else if (sub === "tilt" && parts.length >= 2) {
+		const deg = parseFloat(parts[1]);
+		if (Number.isNaN(deg)) {
+			player.sendMessage("§cUsage: /scriptevent " + CMD_PREFIX + ":display tilt <-90..90>");
+			return;
+		}
+		const clamped = Math.max(-90.0, Math.min(90.0, deg));
+		for (const e of ents) e.setProperty("splat:pitch", clamped);
+		player.onScreenDisplay.setActionBar(`§a∠ Display Tilt set to ${Math.round(clamped)}° (${ents.length})`);
+	} else {
+		player.sendMessage(`§eUsage: /scriptevent ${CMD_PREFIX}:display <spin|nospin|studio|world|scale <n>|tilt <deg>|reset>`);
+	}
+}
+
+export async function openGemDisplayMenu(player, target) {
+	if (!target.isValid()) return;
+	const variant = target.getComponent("minecraft:variant")?.value ?? 0;
+	const clampedVariant = Math.max(0, Math.min(GEM_NAMES.length - 1, variant));
+	const gemName = GEM_NAMES[clampedVariant];
+	const yaw = Math.round(Number(target.getProperty("splat:yaw") ?? 0));
+	const pitch = Math.round(Number(target.getProperty("splat:pitch") ?? 0));
+	const scale = Number(Number(target.getProperty("splat:scale") ?? 1.0).toFixed(2));
+	const spin = Boolean(target.getProperty("splat:spin"));
+	const studioLit = Boolean(target.getProperty("splat:studio_lit"));
+
+	const form = new ActionFormData()
+		.title(`✦ ${gemName}`)
+		.body(
+			`§7Yaw: §f${yaw}°  §7|  Tilt: §f${pitch}°  §7|  Scale: §f${scale}×\\n` +
+			`§7Spin: ${spin ? "§aON" : "§7OFF"}  §7|  Lighting: ${studioLit ? "§eStudio" : "§bWorld"}\\n` +
+			"§8Tip: Crouch + Interact picks up gem immediately."
+		);
+
+	form.button("↻ Rotate +45°");
+	form.button("↺ Rotate -45°");
+	form.button(spin ? "⟳ Turntable Spin: §aON" : "⟳ Turntable Spin: §7OFF");
+	form.button(studioLit ? "☀ Lighting: §eStudio" : "☀ Lighting: §bWorld");
+	form.button(`⤢ Cycle Size (${scale}×)`);
+	form.button(`∠ Cycle Display Tilt (${pitch}°)`);
+	form.button("↺ Reset Pose");
+	form.button("§a✋ Pick Up Gem");
+
+	const res = await showFormWhenReady(player, form);
+	if (!res || res.canceled || res.selection === undefined || !target.isValid()) return;
+
+	const sel = res.selection;
+	const loc = target.location;
+	const dim = target.dimension;
+
+	if (sel === 7) {
+		target.remove();
+		addOrDropItem(player, createGemItem(clampedVariant), loc);
+		dim.playSound("random.pop", loc, { volume: 0.9, pitch: 1.25 });
+		player.onScreenDisplay.setActionBar(`§aPicked up §f${gemName}`);
+		return;
+	}
+
+	if (sel === 0) {
+		const nextYaw = ((yaw + 45) % 360 + 360) % 360;
+		target.setProperty("splat:yaw", nextYaw);
+		player.onScreenDisplay.setActionBar(`§b↻ Yaw: §f${nextYaw}°`);
+	} else if (sel === 1) {
+		const nextYaw = ((yaw - 45) % 360 + 360) % 360;
+		target.setProperty("splat:yaw", nextYaw);
+		player.onScreenDisplay.setActionBar(`§b↺ Yaw: §f${nextYaw}°`);
+	} else if (sel === 2) {
+		const nextSpin = !spin;
+		target.setProperty("splat:spin", nextSpin);
+		player.onScreenDisplay.setActionBar(`§b⟳ Turntable Spin: ${nextSpin ? "§aON" : "§7OFF"}`);
+	} else if (sel === 3) {
+		const nextLit = !studioLit;
+		target.setProperty("splat:studio_lit", nextLit);
+		player.onScreenDisplay.setActionBar(`§e☀ Lighting: ${nextLit ? "§eStudio" : "§bWorld"}`);
+	} else if (sel === 4) {
+		const curIdx = DISPLAY_SCALES.findIndex((s) => Math.abs(s - scale) < 0.05);
+		const nextScale = DISPLAY_SCALES[(curIdx + 1) % DISPLAY_SCALES.length];
+		target.setProperty("splat:scale", nextScale);
+		player.onScreenDisplay.setActionBar(`§a⤢ Size: §f${nextScale}×`);
+	} else if (sel === 5) {
+		const curIdx = DISPLAY_TILTS.findIndex((t) => Math.abs(t - pitch) <= 5);
+		const nextPitch = DISPLAY_TILTS[(curIdx + 1) % DISPLAY_TILTS.length];
+		target.setProperty("splat:pitch", nextPitch);
+		player.onScreenDisplay.setActionBar(`§a∠ Tilt: §f${nextPitch}°`);
+	} else if (sel === 6) {
+		target.setProperty("splat:yaw", 0.0);
+		target.setProperty("splat:pitch", 0.0);
+		target.setProperty("splat:scale", 1.0);
+		target.setProperty("splat:spin", false);
+		target.setProperty("splat:studio_lit", false);
+		player.onScreenDisplay.setActionBar(`§a↺ Reset pose for §f${gemName}`);
+	}
+
+	dim.playSound("block.amethyst_block.chime", loc, { volume: 0.75, pitch: 1.25 });
+	await system.waitTicks(2);
+	if (player.isValid() && target.isValid()) {
+		openGemDisplayMenu(player, target);
+	}
+}
+"""
+        if enable_display_controls
         else ""
     )
-    sample_menu_case = (
-        """	} else if (sel === GEM_NAMES.length + 2) {
+
+    if enable_display_controls:
+        menu_extra_btns = (
+            '	form.button("§e☀ Toggle Studio Lighting (All Placed)");\n'
+            '	form.button("§b⟳ Toggle Turntable Spin (All Placed)");\n'
+            '	form.button("§c✕ Clear Placed Gems");\n'
+        )
+        menu_extra_cases = (
+            """	} else if (sel === GEM_NAMES.length + 1) {
+		toggleAllPlacedProperty(player, "splat:studio_lit", "§e☀ Studio Lighting: §aON", "§b☀ World Lighting: §aON");
+	} else if (sel === GEM_NAMES.length + 2) {
+		toggleAllPlacedProperty(player, "splat:spin", "§b⟳ Turntable Spin: §aON", "§b⟳ Turntable Spin: §7OFF");
+	} else if (sel === GEM_NAMES.length + 3) {
+		clearSpawnedGems(player);
+"""
+        )
+    else:
+        menu_extra_btns = '	form.button("§c✕ Clear Placed Gems");\n'
+        menu_extra_cases = """	} else if (sel === GEM_NAMES.length + 1) {
+		clearSpawnedGems(player);
+"""
+    if include_sample_runner:
+        sample_idx = "GEM_NAMES.length + 4" if enable_display_controls else "GEM_NAMES.length + 2"
+        menu_extra_btns += '	form.button("§e⚡ Toggle Particle Stream (5k Splats)");\n'
+        menu_extra_cases += f"""\t}} else if (sel === {sample_idx}) {{
 		toggleParticleStream(player);
 """
-        if include_sample_runner
+
+    lore_line_3 = (
+        '"§bInteract gem to adjust | §8Crouch + Interact to pick up"'
+        if enable_display_controls
+        else '"§8Crouch + Interact to pick up"'
+    )
+    body_controls = (
+        "§8Place: Interact block | Adjust: Interact gem | Pick up: Crouch + Interact"
+        if enable_display_controls
+        else "§8Place: Interact block | Pick up: Crouch + Interact"
+    )
+    help_controls = (
+        "§dControls: §fInteract Block §7to Place | §fInteract Gem §7to Rotate/Scale/Light | §fCrouch + Interact §7to Pick Up"
+        if enable_display_controls
+        else "§dControls: §fInteract Block §7to Place | §fCrouch + Interact §7to Pick Up"
+    )
+
+    non_sneak_interact = (
+        """	if (!player.isSneaking) {
+		if (!canInteract(player)) return;
+		event.cancel = true;
+		system.run(() => {
+			openGemDisplayMenu(player, target);
+		});
+		return;
+	}"""
+        if enable_display_controls
+        else """	if (!player.isSneaking) {
+		if (canInteract(player)) {
+			const variant = target.getComponent("minecraft:variant")?.value ?? 0;
+			const name = GEM_NAMES[variant] ?? GEM_NAMES[0];
+			system.run(() => {
+				player.onScreenDisplay.setActionBar(`§b✦ ${name} §7(Crouch + Interact to pick up)`);
+			});
+		}
+		return;
+	}"""
+    )
+
+    place_yaw_line = (
+        '\t\tent.setProperty("splat:yaw", computePlayerFacingYaw(player));\n'
+        if enable_display_controls
+        else ""
+    )
+    spawn_yaw_line = (
+        '\t\tent.setProperty("splat:yaw", computePlayerFacingYaw(player));\n'
+        if enable_display_controls
+        else ""
+    )
+    display_cmd_handler = (
+        """
+	if (id === `${CMD_PREFIX}:display` || id === "gem:display") {
+		applyDisplayCommand(player, msg);
+		return;
+	}
+"""
+        if enable_display_controls
         else ""
     )
 
@@ -372,7 +743,7 @@ function createGemItem(variant) {{
 	st.setLore([
 		`§7${{PACK_TITLE}}`,
 		"§eInteract on any block to place",
-		"§8Crouch + Interact to pick up"
+		{lore_line_3}
 	]);
 	return st;
 }}
@@ -430,7 +801,7 @@ function clearSpawnedGems(player) {{
 	player.dimension.playSound("random.fizz", player.location, {{ volume: 0.5, pitch: 1.2 }});
 	player.onScreenDisplay.setActionBar(`§eCleared ${{ents.length}} placed gem(s).`);
 }}
-{sample_helper}
+{sample_helper}{display_helpers}
 async function showFormWhenReady(player, form, attempts = 15) {{
 	for (let i = 0; i < attempts; i++) {{
 		if (!player.isValid()) return null;
@@ -446,14 +817,13 @@ async function showFormWhenReady(player, form, attempts = 15) {{
 export async function openGemMenu(player) {{
 	const form = new ActionFormData()
 		.title(`✦ ${{CATALOG_NAME}}`)
-		.body("§7Select a gem to add to your inventory.\\n§8Place: Interact block | Pick up: Crouch + Interact");
+		.body("§7Select a gem to add to your inventory.\\n{body_controls}");
 
 	form.button({json.dumps(give_all_label)}, `${{ICON_PREFIX}}{primary_icon_idx}`);
 	for (let i = 0; i < GEM_NAMES.length; i++) {{
 		form.button(GEM_NAMES[i], `${{ICON_PREFIX}}${{i}}`);
 	}}
-	form.button("§c✕ Clear Placed Gems");
-{sample_menu_btn}
+{menu_extra_btns}
 	const res = await showFormWhenReady(player, form);
 	if (!res || res.canceled || res.selection === undefined) return;
 
@@ -462,9 +832,7 @@ export async function openGemMenu(player) {{
 		giveGemBatch(player, PRIMARY_INDICES);
 	}} else if (sel >= 1 && sel <= GEM_NAMES.length) {{
 		giveGemItem(player, sel - 1);
-	}} else if (sel === GEM_NAMES.length + 1) {{
-		clearSpawnedGems(player);
-{sample_menu_case}	}}
+{menu_extra_cases}	}}
 }}
 
 export function initPlayer(player) {{
@@ -478,7 +846,7 @@ export function printPackHelp(player) {{
 	player.sendMessage(`§b§l[${{PACK_TITLE}}] §r§7- ${{PACK_SUBTITLE}}`);
 	player.sendMessage(`  §e/scriptevent ${{CMD_PREFIX}}:menu §7- Open Gem Picker UI | §e:items §7- Give primary gems`);
 	player.sendMessage(`  §a/scriptevent ${{CMD_PREFIX}}:spawn <0-${{GEM_NAMES.length - 1}}> §7- Spawn in front | §e:clear §7- Clear`);
-{extra_help_line}	player.sendMessage("§dControls: §fInteract Block §7to Place | §fCrouch + Interact §7to Pick Up");
+{extra_help_line}	player.sendMessage({json.dumps(help_controls)});
 }}
 
 // Compact startup notice + Catalog item when player spawns (or after /reload)
@@ -513,21 +881,12 @@ world.beforeEvents.itemUse.subscribe((event) => {{
 	}});
 }});
 
-// 1. PICKUP MECHANIC: Crouch + Interact (Sneak + Right-Click/Tap) on a Gem Entity
+// 1. INSPECT / PICKUP MECHANIC: Interact (adjust display) or Crouch + Interact (pick up)
 world.beforeEvents.playerInteractWithEntity.subscribe((event) => {{
 	const {{ player, target }} = event;
 	if (!target || target.typeId !== ENTITY_ID) return;
 
-	if (!player.isSneaking) {{
-		if (canInteract(player)) {{
-			const variant = target.getComponent("minecraft:variant")?.value ?? 0;
-			const name = GEM_NAMES[variant] ?? GEM_NAMES[0];
-			system.run(() => {{
-				player.onScreenDisplay.setActionBar(`§b✦ ${{name}} §7(Crouch + Interact to pick up)`);
-			}});
-		}}
-		return;
-	}}
+{non_sneak_interact}
 
 	if (!canInteract(player)) return;
 	event.cancel = true;
@@ -590,7 +949,7 @@ world.beforeEvents.playerInteractWithBlock.subscribe((event) => {{
 		const ent = dim.spawnEntity(ENTITY_ID, spawnPos);
 		ent.triggerEvent(`splat:set_variant_${{variant}}`);
 		ent.nameTag = GEM_NAMES[variant];
-
+{place_yaw_line}
 		dim.playSound("dig.amethyst_block", spawnPos, {{ volume: 1.0, pitch: 1.15 }});
 		player.onScreenDisplay.setActionBar(`§dPlaced §f${{GEM_NAMES[variant]}}`);
 
@@ -650,7 +1009,7 @@ system.afterEvents.scriptEventReceive.subscribe((event) => {{
 		clearSpawnedGems(player);
 		return;
 	}}
-
+{display_cmd_handler}
 	if (id === `${{CMD_PREFIX}}:spawn` || id === "gem:spawn") {{
 		let variant = 0;
 		if (msg.length > 0) {{
@@ -680,7 +1039,7 @@ system.afterEvents.scriptEventReceive.subscribe((event) => {{
 		const ent = dim.spawnEntity(ENTITY_ID, spawnPos);
 		ent.triggerEvent(`splat:set_variant_${{variant}}`);
 		ent.nameTag = GEM_NAMES[variant];
-
+{spawn_yaw_line}
 		dim.playSound("block.amethyst_block.chime", spawnPos, {{ volume: 1.0, pitch: 1.1 }});
 		player.onScreenDisplay.setActionBar(`§aSpawned §f${{GEM_NAMES[variant]}}`);
 	}}

@@ -1,0 +1,8 @@
+{
+  "format_version": "1.16.100",
+  "minecraft:texture_set": {
+    "color": "fbx_gem_tex_0",
+    "normal": "fbx_gem_tex_0_normal",
+    "metalness_emissive_roughness": "fbx_gem_tex_0_mer"
+  }
+}

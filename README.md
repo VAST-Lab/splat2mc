@@ -15,27 +15,29 @@ Place your `.ply` Gaussian Splat files in `gem_files/` and build any combination
 * **In-Game Commands:** `/scriptevent imposter:menu`, `:items`, `:spawn <0..N-1|slug>`, `:clear`, `:help`
 
 ### 2. `bedrock/02_SplatMesh_Pack` — High-to-Low TSDF Splat-to-Mesh Bake
-* **Multi-View TSDF & Marching Cubes (`tools/export_splat_mesh.py`):** Renders 42 Fibonacci-sphere 3DGS RGB-D views (using median depth `T <= 0.5`), fuses them into a `216³` TSDF volume with visual-hull free-space carving (preserving concavities, spires, and tunnels without internal hollow shells), and extracts a clean single-component low-poly shell via QEM decimation + Taubin smoothing. (The prior Quad-Sphere shrinkwrap pack is archived at `bedrock/_archive/mesh_converted_from_splat/`.)
-* **Connected-Chart UV & Occlusion-Tested Bake:** Unwraps overlap-free connected UV charts and bakes visibility-tested multi-view 3DGS colors with distance-transform padding (plus optional `--bake-normals` and `--save-fbx` to `gem_files/FBX_Output/`).
+* **Multi-View TSDF & Marching Cubes (`tools/export_splat_mesh.py`):** Renders 48 Fibonacci-sphere 3DGS RGB-D views (using transmittance-interpolated median depth `T <= 0.5`), fuses them into a closed Gaussian-smoothed `240³` TSDF volume with depth-discontinuity confidence & visual-hull free-space carving, and extracts a clean single-component low-poly shell via `agg=5` QEM decimation + flip-guarded Taubin smoothing. (The prior Quad-Sphere shrinkwrap pack is archived at `bedrock/_archive/mesh_converted_from_splat/`.)
+* **Positive-Handedness Skyline UV, Sharp Bake & PBR:** Unwraps overlap-free connected UV charts with positive UV winding (`negUV = 0`), small-chart merging, OBB alignment, and 90°-rotating Skyline packing; bakes two-pass view-aligned (`cos⁸`) diffuse atlases with masked unsharp sharpening, DirectX Y- tangent-space normal maps (`*_normal.png`), mineral-calibrated MER maps (`*_mer.png`), and `texture_set.json` for Vibrant Visuals / RTX PBR.
 * **Configurable Bake Tiers:**
-  * **Low (`low`):** `6,000` tris @ `1024px` baked diffuse
-  * **Medium (`med`, default):** `14,000` tris @ `2048px` baked diffuse
-  * **High (`high`):** `24,000` tris @ `4096px` baked diffuse
-* **In-Game Commands:** `/scriptevent polymesh:menu`, `:items`, `:spawn <0..N-1|slug>`, `:clear`, `:help`
+  * **Low (`low`):** `8,000` tris @ `1024px` baked PBR
+  * **Medium (`med`, default):** `16,000` tris @ `2048px` baked PBR
+  * **High (`high`):** `26,000` tris @ `4096px` baked PBR
+* **Renderer & Showcase Display Controls:** Uses Bedrock's native `entity_nocull` material with dual conditional render controllers (**World PBR** and full-bright **Studio Lighting**), flush ground contact (`min_y = 0.15`), player-facing placement yaw, and an interactive **Gem Display Inspector** (standing **Interact** on a placed gem to rotate ±45°, toggle turntable spin, toggle Studio/World lighting, cycle scale `0.5×–3.0×`, cycle display tilt `0°–90°`, or pick up; **Crouch + Interact** picks up immediately).
+* **In-Game Commands:** `/scriptevent polymesh:menu`, `:items`, `:spawn <0..N-1|slug>`, `:display <spin|nospin|studio|world|scale <n>|tilt <deg>|reset>`, `:clear`, `:help`
 
 ### 3. `bedrock/03_SplatRenderer_Pack` — Full Oriented Splat Cloud & Particle Stream *(Legacy Reference)*
 * **Static Splat Cloud Entities (`tools/export_geo_splat.py`):** Pairs inset depth-writing core quads (`core_*`) with quaternion-oriented, anisotropic feathered Gaussian surface splats (`s_*`) at `800`, `1500` (default), or `2500` splat planes.
 * **Oriented Particle Streamer (`tools/export_oriented.py`):** Look at a block and click **Toggle Particle Stream** in the catalog menu (or run `/scriptevent sample:run`) to stream 5,000 double-sided oriented Gaussian splat particles.
 * **In-Game Commands:** `/scriptevent splat:menu`, `:items`, `:spawn <0..N-1|slug>`, `:clear`, `:help`, `sample:run`
 
-### 4. `bedrock/04_FBXMesh_Pack` — High-to-Low Poly FBX Bake *(Optional)*
-* **High-Poly Scan Decimation & Clean (`tools/export_fbx_mesh.py`):** Reads binary FBX photogrammetry scans from `gem_files/FBX/*.fbx` + `*_diffuse.png`, converts Z-up scans to Y-up Minecraft coordinates, keeps the largest connected component (no floating triangles/vertices), performs QEM decimation + gentle Taubin smoothing, and emits 4-vertex degenerate quads (`MCPE-186053` safe).
-* **UV Unwrap & High-to-Low Texture Bake:** Automatically unwraps connected UV charts with distance-transform padding and bakes high-res diffuse textures (plus optional `--bake-normals` PBR tangent-space normal maps, off by default).
+### 4. `bedrock/04_FBXMesh_Pack` — High-to-Low Poly FBX Bake & PBR Showcase
+* **High-Poly Scan Decimation & Clean (`tools/export_fbx_mesh.py`):** Reads binary FBX photogrammetry scans (auto-detecting `GlobalSettings.UpAxis` Z-up vs Y-up), keeps the largest connected component, performs QEM decimation + flip-guarded Taubin smoothing, and emits 4-vertex degenerate quads (`MCPE-186053` safe).
+* **UV Unwrap, 3D Hole Inpainting & PBR Bake:** Unwraps positive-handedness Skyline OBB UV charts, performs normal-consistent `2×2` supersampled diffuse baking with 3D inverse-distance/normal-aligned inpainting of untextured `(0,0,0)` photogrammetry regions, and generates DirectX Y- normal maps + mineral-calibrated MER maps + `texture_set.json` (plus `--upgrade-existing` to upgrade built packs in-place).
 * **Configurable Bake Tiers:**
-  * **Low (`low`):** `6,000` tris @ `512px` baked diffuse
-  * **Medium (`med`, default):** `16,000` tris @ `1024px` baked diffuse
-  * **High (`high`):** `28,000` tris @ `2048px` baked diffuse
-* **In-Game Commands:** `/scriptevent fbxmesh:menu`, `:items`, `:spawn <0..N-1|slug>`, `:clear`, `:help`
+  * **Low (`low`):** `6,000` tris @ `1024px` baked PBR
+  * **Medium (`med`, default):** `16,000` tris @ `2048px` baked PBR
+  * **High (`high`):** `28,000` tris @ `4096px` baked PBR
+* **Renderer & Showcase Display Controls:** Same native `entity_nocull` PBR pipeline, dual World/Studio lighting render controllers, studio-lit 128×128 icons, and interactive **Gem Display Inspector**.
+* **In-Game Commands:** `/scriptevent fbxmesh:menu`, `:items`, `:spawn <0..N-1|slug>`, `:display <spin|nospin|studio|world|scale <n>|tilt <deg>|reset>`, `:clear`, `:help`
 
 ---
 

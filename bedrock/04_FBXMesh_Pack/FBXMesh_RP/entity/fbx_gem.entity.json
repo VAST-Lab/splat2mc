@@ -4,7 +4,7 @@
     "description": {
       "identifier": "custom:fbx_gem",
       "materials": {
-        "default": "fbx_gem_opaque"
+        "default": "entity_nocull"
       },
       "textures": {
         "default": "textures/entity/fbx_gem_tex_0",
@@ -28,8 +28,37 @@
         "gem_6": "geometry.fbx_gem_6",
         "gem_7": "geometry.fbx_gem_7"
       },
+      "animations": {
+        "display": "animation.fbx_gem.display"
+      },
+      "scripts": {
+        "initialize": [
+          "v.disp_yaw = 0.0;",
+          "v.disp_pitch = 0.0;",
+          "v.disp_scale = 1.0;",
+          "v.disp_spin = 0.0;",
+          "v.tilt_lift = 0.0;",
+          "v.disp_bob = 0.0;"
+        ],
+        "pre_animation": [
+          "v.disp_yaw = query.property('splat:yaw');",
+          "v.disp_pitch = query.property('splat:pitch');",
+          "v.disp_scale = math.clamp(query.property('splat:scale'), 0.25, 4.0);",
+          "v.disp_spin = query.property('splat:spin') ? math.mod(query.life_time * 24.0, 360.0) : 0.0;",
+          "v.tilt_lift = math.abs(math.sin(v.disp_pitch)) * 4.5;",
+          "v.disp_bob = v.tilt_lift + (query.property('splat:spin') ? (1.2 + math.sin(query.life_time * 90.0) * 0.6) : 0.0);"
+        ],
+        "animate": [
+          "display"
+        ]
+      },
       "render_controllers": [
-        "controller.render.fbx_gem"
+        {
+          "controller.render.fbx_gem": "!query.property('splat:studio_lit')"
+        },
+        {
+          "controller.render.fbx_gem_studio": "query.property('splat:studio_lit')"
+        }
       ]
     }
   }

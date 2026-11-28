@@ -24,15 +24,21 @@ from pathlib import Path
 import numba
 import numpy as np
 from PIL import Image
+from scipy.ndimage import gaussian_filter
 from scipy.spatial import cKDTree
 from skimage.measure import marching_cubes
 import trimesh
 
 from mesh_bake_utils import (
+    blend_micro_normals_from_diffuse,
+    build_gem_mer_map,
     decimate_and_clean_mesh,
     dilate_atlas,
+    ensure_unit_vertex_normals,
     rasterize_low_uv_chart,
     render_mesh_icon,
+    save_rgb_png,
+    sharpen_masked_atlas,
     unwrap_connected_charts,
     write_bedrock_polymesh_geo,
     write_binary_fbx,
@@ -62,14 +68,16 @@ def rasterize_splats_ortho_rgbd(
     Front-to-back orthographic 3DGS rasterizer computing:
     - `img`   (H, W, 3): premultiplied RGB
     - `alpha` (H, W)   : accumulated opacity (1 - T)
-    - `z_hit` (H, W)   : median surface depth where T crosses 0.5 (weighted mean fallback)
+    - `z_hit` (H, W)   : interpolated median surface depth where T crosses 0.5
     """
     img = np.zeros((H, W, 3), dtype=np.float32)
     T = np.ones((H, W), dtype=np.float32)
     z_hit = np.zeros((H, W), dtype=np.float32)
+    z_prev = np.zeros((H, W), dtype=np.float32)
     z_wsum = np.zeros((H, W), dtype=np.float32)
     w_sum = np.zeros((H, W), dtype=np.float32)
     has_median = np.zeros((H, W), dtype=np.uint8)
+    has_prev = np.zeros((H, W), dtype=np.uint8)
     n = len(u_px)
 
     for idx in range(n):
@@ -126,7 +134,13 @@ def rasterize_splats_ortho_rgbd(
                 t_new = t_val * (1.0 - alpha)
                 if has_median[py, px] == 0 and t_new <= 0.5:
                     has_median[py, px] = 1
-                    z_hit[py, px] = pz
+                    if has_prev[py, px] != 0 and (t_val - t_new) > 1e-6:
+                        frac = (t_val - 0.5) / (t_val - t_new)
+                        z_hit[py, px] = z_prev[py, px] + frac * (pz - z_prev[py, px])
+                    else:
+                        z_hit[py, px] = pz
+                z_prev[py, px] = pz
+                has_prev[py, px] = 1
                 T[py, px] = t_new
 
     for py in range(H):
@@ -242,8 +256,8 @@ def _render_single_rgbd_view(
 
 def render_multiview_rgbd(
     scene: GaussianScene,
-    n_views: int = 42,
-    view_res: int = 384,
+    n_views: int = 48,
+    view_res: int = 768,
     fill_ratio: float = 0.84,
     hue_shift_deg: float = 0.0,
 ) -> list[dict]:
@@ -266,6 +280,31 @@ def render_multiview_rgbd(
 # ==============================================================================
 # 2. Multi-View TSDF Fusion + Space Carving & Marching Cubes Surface Extraction
 # ==============================================================================
+def _compute_view_edge_conf(alphas: np.ndarray, zhits: np.ndarray, vox_sz: float) -> np.ndarray:
+    """Downweight TSDF confidence at depth discontinuities and 1px silhouette rims."""
+    n_v, H, W = alphas.shape
+    conf = np.ones((n_v, H, W), dtype=np.float32)
+    z_thresh = 3.5 * vox_sz
+    opaque = alphas >= 0.20
+
+    jump = np.zeros((n_v, H, W), dtype=bool)
+    rim = np.zeros((n_v, H, W), dtype=bool)
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        sy0, sy1 = max(0, -dy), H - max(0, dy)
+        sx0, sx1 = max(0, -dx), W - max(0, dx)
+        ty0, ty1 = max(0, dy), H - max(0, -dy)
+        tx0, tx1 = max(0, dx), W - max(0, -dx)
+
+        op_nb = opaque[:, sy0:sy1, sx0:sx1]
+        dz = np.abs(zhits[:, ty0:ty1, tx0:tx1] - zhits[:, sy0:sy1, sx0:sx1])
+        jump[:, ty0:ty1, tx0:tx1] |= opaque[:, ty0:ty1, tx0:tx1] & op_nb & (dz > z_thresh)
+        rim[:, ty0:ty1, tx0:tx1] |= opaque[:, ty0:ty1, tx0:tx1] & (~op_nb)
+
+    conf[rim] = 0.60
+    conf[jump] = 0.25
+    return conf
+
+
 @numba.njit(parallel=True, fastmath=True, nogil=True)
 def _integrate_tsdf_views_kernel(
     grid_res: int,
@@ -278,17 +317,19 @@ def _integrate_tsdf_views_kernel(
     px_scales: np.ndarray,
     alphas: np.ndarray,
     zhits: np.ndarray,
+    edge_confs: np.ndarray,
 ) -> np.ndarray:
     """
     Integrate N orthographic Alpha + Median-Depth views into a 3D TSDF volume.
     Convention: `tsdf > 0` = outside / empty air, `tsdf < 0` = inside crystal.
-    - Background rays (`alpha < 0.35`) carve empty air (`+1.0`).
-    - Surface bands (`signed_dist in [-trunc, +trunc]`) fuse weighted TSDF values.
-    - Deep occluded interiors (`signed_dist < -trunc` with `alpha >= 0.45`) keep an inside bias (`-1.0`)
-      so closed cores never generate hollow interior bubbles.
+    - Background rays (`alpha < 0.20`) carve empty air (`+1.0`).
+    - Surface bands (`alpha >= 0.20`) fuse bilinear-depth-checked TSDF weighted by
+      opacity and depth-edge confidence (eliminating the prior 0.18..0.25 dead zone).
+    - Deep occluded interiors reinforce solid inside bias (`-1.0`).
     """
     n_views, H, W = alphas.shape
     tsdf = np.empty((grid_res, grid_res, grid_res), dtype=np.float32)
+    smooth_z_spread = 2.5 * vox_sz
 
     for ix in numba.prange(grid_res):
         px = origin + ix * vox_sz
@@ -313,24 +354,48 @@ def _integrate_tsdf_views_kernel(
                         continue
 
                     a = alphas[v, iv, iu]
-                    if a < 0.18:
+                    if a < 0.20:
                         # Free-space ray carving keeps real tunnels and pockets open
                         w_acc += 0.45
                         v_acc += 0.45
                         continue
 
-                    if a >= 0.25:
-                        z_p = -(px * cams[v, 0] + py * cams[v, 1] + pz * cams[v, 2])
-                        d = zhits[v, iv, iu] - z_p  # >0 in front of surface, <0 behind
-                        if d >= -trunc:
-                            sdf_n = min(1.0, d / trunc)
-                            w = 1.0 if d <= trunc else 0.5
-                            w_acc += w
-                            v_acc += w * sdf_n
-                        else:
-                            # Deep behind visible surface: reinforce solid interior softly
-                            w_acc += 0.05
-                            v_acc -= 0.05
+                    # Bilinear depth sampling when 2x2 neighborhood is smooth & opaque
+                    x0 = int(math.floor(fu))
+                    y0 = int(math.floor(fv))
+                    z_surf = zhits[v, iv, iu]
+                    if 0 <= x0 < W - 1 and 0 <= y0 < H - 1:
+                        a00 = alphas[v, y0, x0]
+                        a10 = alphas[v, y0, x0 + 1]
+                        a01 = alphas[v, y0 + 1, x0]
+                        a11 = alphas[v, y0 + 1, x0 + 1]
+                        if min(a00, min(a10, min(a01, a11))) >= 0.20:
+                            z00 = zhits[v, y0, x0]
+                            z10 = zhits[v, y0, x0 + 1]
+                            z01 = zhits[v, y0 + 1, x0]
+                            z11 = zhits[v, y0 + 1, x0 + 1]
+                            z_min = min(min(z00, z10), min(z01, z11))
+                            z_max = max(max(z00, z10), max(z01, z11))
+                            if z_max - z_min < smooth_z_spread:
+                                dx = fu - x0
+                                dy = fv - y0
+                                z_surf = (
+                                    (z00 * (1.0 - dx) + z10 * dx) * (1.0 - dy)
+                                    + (z01 * (1.0 - dx) + z11 * dx) * dy
+                                )
+
+                    z_p = -(px * cams[v, 0] + py * cams[v, 1] + pz * cams[v, 2])
+                    d = z_surf - z_p  # >0 in front of surface, <0 behind
+                    a_w = min(1.0, (a - 0.15) / 0.45)
+                    if d >= -trunc:
+                        sdf_n = min(1.0, d / trunc)
+                        conf = edge_confs[v, iv, iu] * a_w
+                        w = conf * (1.0 if d <= trunc else 0.5)
+                        w_acc += w
+                        v_acc += w * sdf_n
+                    else:
+                        w_acc += 0.05 * a_w
+                        v_acc -= 0.05 * a_w
 
                 tsdf[ix, iy, iz] = v_acc / w_acc
     return tsdf
@@ -340,9 +405,9 @@ def extract_splat_highpoly_mesh(
     views: list[dict],
     span: float,
     fill_ratio: float = 0.84,
-    grid_res: int = 216,
+    grid_res: int = 240,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fuse multi-view RGB-D renders into a TSDF volume and extract high-poly tris via Marching Cubes."""
+    """Fuse multi-view RGB-D renders into a smoothed closed TSDF volume and extract Marching Cubes tris."""
     half_world = (span / fill_ratio) * 0.52
     vox_sz = (2.0 * half_world) / float(grid_res)
     origin = -half_world + 0.5 * vox_sz
@@ -354,23 +419,33 @@ def extract_splat_highpoly_mesh(
     px_scales = np.array([v["px_per_unit"] for v in views], dtype=np.float32)
     alphas = np.stack([v["alpha"] for v in views]).astype(np.float32)
     zhits = np.stack([v["z_hit"] for v in views]).astype(np.float32)
+    edge_confs = _compute_view_edge_conf(alphas, zhits, vox_sz)
 
     tsdf = _integrate_tsdf_views_kernel(
-        grid_res, origin, vox_sz, trunc, cams, rights, ups, px_scales, alphas, zhits
+        grid_res, origin, vox_sz, trunc, cams, rights, ups, px_scales, alphas, zhits, edge_confs
     )
+    tsdf = gaussian_filter(tsdf, sigma=0.75)
+    # Seal all 6 outer boundary planes positive to guarantee closed watertight MC extraction
+    tsdf[0, :, :] = np.maximum(tsdf[0, :, :], 0.1)
+    tsdf[-1, :, :] = np.maximum(tsdf[-1, :, :], 0.1)
+    tsdf[:, 0, :] = np.maximum(tsdf[:, 0, :], 0.1)
+    tsdf[:, -1, :] = np.maximum(tsdf[:, -1, :], 0.1)
+    tsdf[:, :, 0] = np.maximum(tsdf[:, :, 0], 0.1)
+    tsdf[:, :, -1] = np.maximum(tsdf[:, :, -1], 0.1)
 
     verts, faces, _, _ = marching_cubes(tsdf, level=0.0, spacing=(vox_sz, vox_sz, vox_sz))
     verts = verts.astype(np.float32) + origin
     faces = faces.astype(np.int32)
-    # Ensure outward winding (positive signed volume) directly at extraction time
-    signed_vol = float(np.sum(np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]]) * verts[faces[:, 0]]))
+    signed_vol = float(
+        np.sum(np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]]) * verts[faces[:, 0]])
+    )
     if signed_vol < 0.0:
         faces = faces[:, [0, 2, 1]].astype(np.int32)
     return verts, faces
 
 
 # ==============================================================================
-# 3. Visibility-Tested Multi-View Texture & Optional Normal Baker
+# 3. Visibility-Tested Multi-View Texture & DirectX Normal Baker
 # ==============================================================================
 @numba.njit(parallel=True, fastmath=True, nogil=True)
 def _bake_multiview_texels_kernel(
@@ -387,9 +462,10 @@ def _bake_multiview_texels_kernel(
     fallback_rgb: np.ndarray,
 ) -> np.ndarray:
     """
-    For each low-poly UV texel `(P, N)`, project into all 42 rendered views and blend the
-    most perpendicular, depth-verified un-occluded views. Falls back to nearest opaque
-    splat color only inside deep cracks occluded from every angle.
+    Two-pass visibility-tested multi-view color baker:
+    Pass 1 locates `max_cos` among depth-verified un-occluded views;
+    Pass 2 blends only views within `cos_a >= max(0.20, max_cos * 0.78)` weighted by
+    `(cos_a ** 8) * depth_w` to eliminate multi-view parallax blur.
     """
     m = len(t_pos)
     n_views, H, W, _ = rgbs.shape
@@ -399,16 +475,13 @@ def _bake_multiview_texels_kernel(
         px, py, pz = t_pos[idx, 0], t_pos[idx, 1], t_pos[idx, 2]
         nx, ny, nz = t_norm[idx, 0], t_norm[idx, 1], t_norm[idx, 2]
 
-        r_sum = 0.0
-        g_sum = 0.0
-        b_sum = 0.0
-        w_sum = 0.0
-
-        best_loose_r = 0.0
-        best_loose_g = 0.0
-        best_loose_b = 0.0
+        max_cos = -1.0
         best_loose_score = -1.0
+        best_loose_v = -1
+        best_loose_fx = 0.0
+        best_loose_fy = 0.0
 
+        # Pass 1: find tightest view alignment among depth-verified views
         for v in range(n_views):
             cos_a = nx * cams[v, 0] + ny * cams[v, 1] + nz * cams[v, 2]
             if cos_a <= 0.12:
@@ -429,58 +502,118 @@ def _bake_multiview_texels_kernel(
             if min(a00, min(a10, min(a01, a11))) < 0.40:
                 continue
 
-            # Nearest/2x2 depth visibility check to prevent projecting occluders onto hidden faces
             z_p = -(px * cams[v, 0] + py * cams[v, 1] + pz * cams[v, 2])
             z_hit = zhits[v, int(fy + 0.5), int(fx + 0.5)]
             dz = abs(z_p - z_hit)
 
-            dx = fx - x0
-            dy = fy - y0
-            w00 = (1.0 - dx) * (1.0 - dy)
-            w10 = dx * (1.0 - dy)
-            w01 = (1.0 - dx) * dy
-            w11 = dx * dy
-
-            cr = (
-                rgbs[v, y0, x0, 0] * w00 + rgbs[v, y0, x0 + 1, 0] * w10
-                + rgbs[v, y0 + 1, x0, 0] * w01 + rgbs[v, y0 + 1, x0 + 1, 0] * w11
-            )
-            cg = (
-                rgbs[v, y0, x0, 1] * w00 + rgbs[v, y0, x0 + 1, 1] * w10
-                + rgbs[v, y0 + 1, x0, 1] * w01 + rgbs[v, y0 + 1, x0 + 1, 1] * w11
-            )
-            cb = (
-                rgbs[v, y0, x0, 2] * w00 + rgbs[v, y0, x0 + 1, 2] * w10
-                + rgbs[v, y0 + 1, x0, 2] * w01 + rgbs[v, y0 + 1, x0 + 1, 2] * w11
-            )
-
             if dz <= depth_tol:
-                ang_w = cos_a * cos_a * cos_a
+                if cos_a > max_cos:
+                    max_cos = cos_a
+            else:
+                loose = cos_a / (1.0 + dz / depth_tol)
+                if loose > best_loose_score:
+                    best_loose_score = loose
+                    best_loose_v = v
+                    best_loose_fx = fx
+                    best_loose_fy = fy
+
+        if max_cos > 0.12:
+            cos_thresh = max(0.20, max_cos * 0.78)
+            r_sum = 0.0
+            g_sum = 0.0
+            b_sum = 0.0
+            w_sum = 0.0
+
+            # Pass 2: sharp weighted blend of top-aligned un-occluded views
+            for v in range(n_views):
+                cos_a = nx * cams[v, 0] + ny * cams[v, 1] + nz * cams[v, 2]
+                if cos_a < cos_thresh:
+                    continue
+
+                sc = px_scales[v]
+                fx = (px * rights[v, 0] + py * rights[v, 1] + pz * rights[v, 2]) * sc + W * 0.5
+                fy = -(px * ups[v, 0] + py * ups[v, 1] + pz * ups[v, 2]) * sc + H * 0.5
+                x0 = int(math.floor(fx))
+                y0 = int(math.floor(fy))
+                if x0 < 0 or x0 >= W - 1 or y0 < 0 or y0 >= H - 1:
+                    continue
+
+                a00 = alphas[v, y0, x0]
+                a10 = alphas[v, y0, x0 + 1]
+                a01 = alphas[v, y0 + 1, x0]
+                a11 = alphas[v, y0 + 1, x0 + 1]
+                if min(a00, min(a10, min(a01, a11))) < 0.40:
+                    continue
+
+                z_p = -(px * cams[v, 0] + py * cams[v, 1] + pz * cams[v, 2])
+                z_hit = zhits[v, int(fy + 0.5), int(fx + 0.5)]
+                dz = abs(z_p - z_hit)
+                if dz > depth_tol:
+                    continue
+
+                dx = fx - x0
+                dy = fy - y0
+                w00 = (1.0 - dx) * (1.0 - dy)
+                w10 = dx * (1.0 - dy)
+                w01 = (1.0 - dx) * dy
+                w11 = dx * dy
+
+                cr = (
+                    rgbs[v, y0, x0, 0] * w00 + rgbs[v, y0, x0 + 1, 0] * w10
+                    + rgbs[v, y0 + 1, x0, 0] * w01 + rgbs[v, y0 + 1, x0 + 1, 0] * w11
+                )
+                cg = (
+                    rgbs[v, y0, x0, 1] * w00 + rgbs[v, y0, x0 + 1, 1] * w10
+                    + rgbs[v, y0 + 1, x0, 1] * w01 + rgbs[v, y0 + 1, x0 + 1, 1] * w11
+                )
+                cb = (
+                    rgbs[v, y0, x0, 2] * w00 + rgbs[v, y0, x0 + 1, 2] * w10
+                    + rgbs[v, y0 + 1, x0, 2] * w01 + rgbs[v, y0 + 1, x0 + 1, 2] * w11
+                )
+
+                c2 = cos_a * cos_a
+                c4 = c2 * c2
+                ang_w = c4 * c4
                 depth_w = math.exp(-0.5 * (dz / (0.5 * depth_tol)) ** 2)
                 wt = ang_w * depth_w
                 r_sum += cr * wt
                 g_sum += cg * wt
                 b_sum += cb * wt
                 w_sum += wt
-            else:
-                loose = cos_a / (1.0 + dz / depth_tol)
-                if loose > best_loose_score:
-                    best_loose_score = loose
-                    best_loose_r = cr
-                    best_loose_g = cg
-                    best_loose_b = cb
 
-        if w_sum > 1e-6:
-            rr = r_sum / w_sum
-            gg = g_sum / w_sum
-            bb = b_sum / w_sum
+            if w_sum > 1e-8:
+                rr = r_sum / w_sum
+                gg = g_sum / w_sum
+                bb = b_sum / w_sum
+                out_rgb[idx, 0] = min(255, max(0, int(rr * 255.0 + 0.5)))
+                out_rgb[idx, 1] = min(255, max(0, int(gg * 255.0 + 0.5)))
+                out_rgb[idx, 2] = min(255, max(0, int(bb * 255.0 + 0.5)))
+                continue
+
+        if best_loose_score > 0.35 and best_loose_v >= 0:
+            x0 = int(math.floor(best_loose_fx))
+            y0 = int(math.floor(best_loose_fy))
+            dx = best_loose_fx - x0
+            dy = best_loose_fy - y0
+            w00 = (1.0 - dx) * (1.0 - dy)
+            w10 = dx * (1.0 - dy)
+            w01 = (1.0 - dx) * dy
+            w11 = dx * dy
+            rr = (
+                rgbs[best_loose_v, y0, x0, 0] * w00 + rgbs[best_loose_v, y0, x0 + 1, 0] * w10
+                + rgbs[best_loose_v, y0 + 1, x0, 0] * w01 + rgbs[best_loose_v, y0 + 1, x0 + 1, 0] * w11
+            )
+            gg = (
+                rgbs[best_loose_v, y0, x0, 1] * w00 + rgbs[best_loose_v, y0, x0 + 1, 1] * w10
+                + rgbs[best_loose_v, y0 + 1, x0, 1] * w01 + rgbs[best_loose_v, y0 + 1, x0 + 1, 1] * w11
+            )
+            bb = (
+                rgbs[best_loose_v, y0, x0, 2] * w00 + rgbs[best_loose_v, y0, x0 + 1, 2] * w10
+                + rgbs[best_loose_v, y0 + 1, x0, 2] * w01 + rgbs[best_loose_v, y0 + 1, x0 + 1, 2] * w11
+            )
             out_rgb[idx, 0] = min(255, max(0, int(rr * 255.0 + 0.5)))
             out_rgb[idx, 1] = min(255, max(0, int(gg * 255.0 + 0.5)))
             out_rgb[idx, 2] = min(255, max(0, int(bb * 255.0 + 0.5)))
-        elif best_loose_score > 0.35:
-            out_rgb[idx, 0] = min(255, max(0, int(best_loose_r * 255.0 + 0.5)))
-            out_rgb[idx, 1] = min(255, max(0, int(best_loose_g * 255.0 + 0.5)))
-            out_rgb[idx, 2] = min(255, max(0, int(best_loose_b * 255.0 + 0.5)))
         else:
             out_rgb[idx, 0] = fallback_rgb[idx, 0]
             out_rgb[idx, 1] = fallback_rgb[idx, 1]
@@ -497,7 +630,7 @@ def _bake_splat_normals_kernel(
     nn_tri: np.ndarray,
     hi_fnorm: np.ndarray,
 ) -> np.ndarray:
-    """Bake tangent-space normals from nearest high-poly TSDF Marching Cubes triangles."""
+    """Bake DirectX Y- tangent-space normals from nearest high-poly TSDF Marching Cubes triangles."""
     m = len(t_norm)
     out_nrm = np.empty((m, 3), dtype=np.uint8)
     for idx in numba.prange(m):
@@ -509,7 +642,8 @@ def _bake_splat_normals_kernel(
         tny = hnx * t_bitan[idx, 0] + hny * t_bitan[idx, 1] + hnz * t_bitan[idx, 2]
         tnz = hnx * t_norm[idx, 0] + hny * t_norm[idx, 1] + hnz * t_norm[idx, 2]
         out_nrm[idx, 0] = min(255, max(0, int((tnx * 0.5 + 0.5) * 255.0 + 0.5)))
-        out_nrm[idx, 1] = min(255, max(0, int((tny * 0.5 + 0.5) * 255.0 + 0.5)))
+        # DirectX Y- convention for Minecraft Bedrock
+        out_nrm[idx, 1] = min(255, max(0, int((-tny * 0.5 + 0.5) * 255.0 + 0.5)))
         out_nrm[idx, 2] = min(255, max(0, int((max(0.0, tnz) * 0.5 + 0.5) * 255.0 + 0.5)))
     return out_nrm
 
@@ -522,22 +656,22 @@ def bake_splat_textures(
     low_mesh: trimesh.Trimesh,
     low_uvs: np.ndarray,
     low_face_uvs: np.ndarray,
-    atlas_res: int = 1024,
-    grid_res: int = 216,
+    atlas_res: int = 2048,
+    grid_res: int = 240,
     fill_ratio: float = 0.84,
     bake_normals: bool = False,
     hue_shift_deg: float = 0.0,
+    out_aux: dict | None = None,
 ) -> tuple[Image.Image, Image.Image | None]:
-    """Bake visibility-tested multi-view 3DGS colors (and optional high-poly normals) onto low UVs."""
+    """Bake visibility-tested multi-view 3DGS colors (and optional DirectX normals) onto low UVs."""
     low_verts = low_mesh.vertices.astype(np.float32)
-    low_norms = low_mesh.vertex_normals.astype(np.float32)
+    low_norms = ensure_unit_vertex_normals(low_mesh)
     low_faces = low_mesh.faces.astype(np.int32)
 
     pys, pxs, t_pos, t_norm, t_tan, t_bitan = rasterize_low_uv_chart(
         atlas_res, low_verts, low_norms, low_faces, low_uvs, low_face_uvs
     )
 
-    # Prepare smooth k=8 inverse-distance weighted DC fallback for any deep occluded crevice
     solid = scene.op > 0.25
     if int(np.sum(solid)) < 32:
         solid = scene.op > 0.05
@@ -563,7 +697,7 @@ def bake_splat_textures(
 
     half_world = (scene.span / fill_ratio) * 0.52
     vox_sz = (2.0 * half_world) / float(grid_res)
-    depth_tol = max(6.5 * vox_sz, scene.span * 0.04)
+    depth_tol = max(4.5 * vox_sz, scene.span * 0.028)
 
     cams = np.stack([v["cam"] for v in views]).astype(np.float32)
     rights = np.stack([v["right"] for v in views]).astype(np.float32)
@@ -581,6 +715,7 @@ def bake_splat_textures(
     mask = np.zeros((atlas_res, atlas_res), dtype=bool)
     diff_atlas[pys, pxs, :3] = baked_rgb
     mask[pys, pxs] = True
+    diff_atlas = sharpen_masked_atlas(diff_atlas, mask, amount=0.30, sigma=1.0)
     diff_img = dilate_atlas(diff_atlas, mask)
 
     nrm_img = None
@@ -595,7 +730,11 @@ def bake_splat_textures(
         baked_nrm = _bake_splat_normals_kernel(t_norm, t_tan, t_bitan, nn_tri.astype(np.int32), hi_fn.astype(np.float32))
         nrm_atlas = np.zeros((atlas_res, atlas_res, 4), dtype=np.uint8)
         nrm_atlas[pys, pxs, :3] = baked_nrm
-        nrm_img = dilate_atlas(nrm_atlas, mask)
+        nrm_atlas_dil = np.asarray(dilate_atlas(nrm_atlas, mask).convert("RGB"), dtype=np.uint8)
+        nrm_img = blend_micro_normals_from_diffuse(nrm_atlas_dil, diff_img, mask, strength=0.14, directx_y=True)
+
+    if out_aux is not None:
+        out_aux["mask"] = mask
 
     return diff_img, nrm_img
 
@@ -605,17 +744,18 @@ def bake_splat_textures(
 # ==============================================================================
 def bake_splat_to_lowpoly(
     ply_file: Path | GaussianScene,
-    target_tris: int = 12000,
-    atlas_res: int = 1024,
+    target_tris: int = 16000,
+    atlas_res: int = 2048,
     smooth_iters: int = 1,
-    n_views: int = 42,
-    view_res: int = 384,
-    grid_res: int = 216,
+    n_views: int = 48,
+    view_res: int = 768,
+    grid_res: int = 240,
     fill_ratio: float = 0.84,
     hue_shift_deg: float = 0.0,
     bake_normals: bool = False,
     flip_y: bool = True,
     cached_high: tuple | None = None,
+    out_aux: dict | None = None,
 ) -> tuple[trimesh.Trimesh, np.ndarray, np.ndarray, Image.Image, Image.Image | None, tuple]:
     """
     Reconstruct a high-poly TSDF mesh from a `.ply` Gaussian Splat, decimate + clean + unwrap
@@ -656,6 +796,7 @@ def bake_splat_to_lowpoly(
         fill_ratio=fill_ratio,
         bake_normals=bake_normals,
         hue_shift_deg=hue_shift_deg,
+        out_aux=out_aux,
     )
     return low_mesh, low_uvs, low_face_uvs, diff_img, nrm_img, cached_high
 
@@ -669,17 +810,18 @@ if __name__ == "__main__":
     parser.add_argument("--tex-out", type=Path, required=True, help="Output baked diffuse PNG path")
     parser.add_argument("--fbx-out", type=Path, default=None, help="Optional output .fbx path (+_diffuse.png)")
     parser.add_argument("--geo-id", type=str, default="geometry.poly_gem_0", help="Bedrock geometry identifier")
-    parser.add_argument("--tris", type=int, default=12000, help="Target triangle count (default: 12000)")
-    parser.add_argument("--res", type=int, default=1024, help="Baked texture resolution (default: 1024)")
+    parser.add_argument("--tris", type=int, default=16000, help="Target triangle count (default: 16000)")
+    parser.add_argument("--res", type=int, default=2048, help="Baked texture resolution (default: 2048)")
     parser.add_argument("--smooth-iters", type=int, default=1, help="Taubin smoothing passes (default: 1)")
-    parser.add_argument("--grid-res", type=int, default=216, help="TSDF voxel resolution (default: 216)")
-    parser.add_argument("--views", type=int, default=42, help="Fibonacci sphere view count (default: 42)")
-    parser.add_argument("--view-res", type=int, default=384, help="Per-view render resolution (default: 384)")
-    parser.add_argument("--bake-normals", action="store_true", help="Also bake tangent-space normal map")
+    parser.add_argument("--grid-res", type=int, default=240, help="TSDF voxel resolution (default: 240)")
+    parser.add_argument("--views", type=int, default=48, help="Fibonacci sphere view count (default: 48)")
+    parser.add_argument("--view-res", type=int, default=768, help="Per-view render resolution (default: 768)")
+    parser.add_argument("--bake-normals", action="store_true", help="Also bake DirectX tangent-space normal & MER maps")
     parser.add_argument("--no-flip-y", action="store_true", help="Do not flip PLY Y axis")
     args = parser.parse_args()
 
     t0 = time.time()
+    aux: dict = {}
     low_mesh, low_uvs, low_face_uvs, diff_img, nrm_img, _ = bake_splat_to_lowpoly(
         args.ply_file,
         target_tris=args.tris,
@@ -690,11 +832,14 @@ if __name__ == "__main__":
         grid_res=args.grid_res,
         bake_normals=args.bake_normals,
         flip_y=not args.no_flip_y,
+        out_aux=aux,
     )
     args.tex_out.parent.mkdir(parents=True, exist_ok=True)
     diff_img.save(args.tex_out, optimize=True)
     if args.bake_normals and nrm_img is not None:
-        nrm_img.save(args.tex_out.with_name(f"{args.tex_out.stem}_normal.png"), optimize=True)
+        save_rgb_png(nrm_img, args.tex_out.with_name(f"{args.tex_out.stem}_normal.png"))
+        mer_img = build_gem_mer_map(diff_img, aux["mask"], args.ply_file.stem)
+        save_rgb_png(mer_img, args.tex_out.with_name(f"{args.tex_out.stem}_mer.png"))
     write_bedrock_polymesh_geo(low_mesh, low_uvs, low_face_uvs, args.geo_out, args.geo_id, atlas_res=args.res)
     if args.fbx_out is not None:
         write_binary_fbx(low_mesh, low_uvs, low_face_uvs, diff_img, args.fbx_out, normal_img=nrm_img)

@@ -1,0 +1,8 @@
+{
+  "format_version": "1.16.100",
+  "minecraft:texture_set": {
+    "color": "poly_gem_tex_12",
+    "normal": "poly_gem_tex_12_normal",
+    "metalness_emissive_roughness": "poly_gem_tex_12_mer"
+  }
+}

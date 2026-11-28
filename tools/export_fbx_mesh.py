@@ -20,14 +20,20 @@ import numba
 import numpy as np
 import trimesh
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 
 from mesh_bake_utils import (
+    blend_micro_normals_from_diffuse,
+    build_gem_mer_map,
     decimate_and_clean_mesh,
     dilate_atlas,
+    ensure_unit_vertex_normals,
+    inpaint_black_holes_3d,
     keep_largest_component_arrays,
     rasterize_low_uv_chart,
     render_mesh_icon,
+    save_rgb_png,
     unwrap_connected_charts,
     write_bedrock_polymesh_geo,
     write_binary_fbx,
@@ -103,6 +109,7 @@ def _decode_fbx_polys_and_uvs(
     uv_ref: str,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Decode `PolygonVertexIndex` into `(tris, tri_uv_indices)` supporting tris or general polys."""
+    safe_uv_indices = np.maximum(uv_indices, 0) if uv_indices is not None else None
     if len(pvi) % 3 == 0 and np.all(pvi[2::3] < 0) and np.all(pvi[0::3] >= 0) and np.all(pvi[1::3] >= 0):
         tris = pvi.reshape(-1, 3).copy()
         tris[:, 2] = ~tris[:, 2]
@@ -110,12 +117,12 @@ def _decode_fbx_polys_and_uvs(
         if uv_coords is None:
             return tris, None
         if uv_mapping == "ByPolygonVertex":
-            if uv_ref == "IndexToDirect" and uv_indices is not None:
-                return tris, uv_indices.reshape(-1, 3).astype(np.int32)
+            if uv_ref == "IndexToDirect" and safe_uv_indices is not None:
+                return tris, safe_uv_indices.reshape(-1, 3).astype(np.int32)
             return tris, np.arange(len(pvi), dtype=np.int32).reshape(-1, 3)
         if uv_mapping == "ByVertice":
-            if uv_ref == "IndexToDirect" and uv_indices is not None:
-                return tris, uv_indices[tris].astype(np.int32)
+            if uv_ref == "IndexToDirect" and safe_uv_indices is not None:
+                return tris, safe_uv_indices[tris].astype(np.int32)
             return tris, tris.copy()
 
     tris_list = []
@@ -128,10 +135,10 @@ def _decode_fbx_polys_and_uvs(
         poly.append(v_idx)
         if uv_coords is not None:
             if uv_mapping == "ByPolygonVertex":
-                u_idx = int(uv_indices[k]) if (uv_ref == "IndexToDirect" and uv_indices is not None) else k
+                u_idx = int(safe_uv_indices[k]) if (uv_ref == "IndexToDirect" and safe_uv_indices is not None) else k
             else:
-                u_idx = int(uv_indices[v_idx]) if (uv_ref == "IndexToDirect" and uv_indices is not None) else v_idx
-            poly_uvs.append(u_idx)
+                u_idx = int(safe_uv_indices[v_idx]) if (uv_ref == "IndexToDirect" and safe_uv_indices is not None) else v_idx
+            poly_uvs.append(max(0, u_idx))
         if is_end:
             for j in range(1, len(poly) - 1):
                 tris_list.append((poly[0], poly[j], poly[j + 1]))
@@ -146,11 +153,12 @@ def _decode_fbx_polys_and_uvs(
 
 def load_fbx_mesh(
     fbx_path: Path,
-    convert_zup: bool = True,
+    convert_zup: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """
     Load the primary mesh from a binary Kaydara FBX file.
-    By default (`convert_zup=True`) converts Z-up scan coordinates to Y-up `(x, z, -y)`.
+    When `convert_zup` is `None`, reads `GlobalSettings.UpAxis` (`2` = Z-up -> Y-up `(x, z, -y)`,
+    `1` = already Y-up). Pass `True`/`False` to override explicitly.
     Returns `(verts, tris, uv_coords, tri_uv_indices)`.
     """
     with open(fbx_path, "rb") as f:
@@ -166,6 +174,7 @@ def load_fbx_mesh(
         uv_indices = None
         uv_mapping = "ByPolygonVertex"
         uv_ref = "Direct"
+        up_axis = 2
         lcl_scale = np.array([1.0, 1.0, 1.0], dtype=np.float64)
         lcl_rot = np.array([0.0, 0.0, 0.0], dtype=np.float64)
         lcl_trans = np.array([0.0, 0.0, 0.0], dtype=np.float64)
@@ -174,7 +183,13 @@ def load_fbx_mesh(
             node = _read_fbx_node(f, is_64)
             if node is None:
                 break
-            if node[0] == "Objects":
+            if node[0] == "GlobalSettings":
+                for ch in node[2]:
+                    if ch[0] == "Properties70":
+                        for pr in ch[2]:
+                            if len(pr[1]) >= 5 and str(pr[1][0]) == "UpAxis":
+                                up_axis = int(pr[1][4])
+            elif node[0] == "Objects":
                 for obj in node[2]:
                     if obj[0] == "Geometry" and verts is None:
                         for ch in obj[2]:
@@ -220,7 +235,8 @@ def load_fbx_mesh(
         verts = verts @ (Rz @ Ry @ Rx).T
     verts = verts + lcl_trans[None, :]
 
-    if convert_zup:
+    do_zup = (up_axis == 2) if convert_zup is None else bool(convert_zup)
+    if do_zup:
         verts_out = np.column_stack([verts[:, 0], verts[:, 2], -verts[:, 1]]).astype(np.float32)
     else:
         verts_out = verts.astype(np.float32)
@@ -295,6 +311,43 @@ def _closest_bary_on_tri(
     return dx * dx + dy * dy + dz * dz, u, v, w
 
 
+@numba.njit(fastmath=True, nogil=True)
+def _sample_bilinear_uv(
+    u: float,
+    v: float,
+    diffuse_rgb: np.ndarray,
+    img_w: int,
+    img_h: int,
+) -> tuple[float, float, float]:
+    u_w = min(1.0, max(0.0, u)) if (-1e-4 <= u <= 1.0 + 1e-4) else (u - math.floor(u))
+    v_w = min(1.0, max(0.0, v)) if (-1e-4 <= v <= 1.0 + 1e-4) else (v - math.floor(v))
+    fx = u_w * (img_w - 1)
+    fy = (1.0 - v_w) * (img_h - 1)
+    x0 = min(img_w - 1, max(0, int(math.floor(fx))))
+    y0 = min(img_h - 1, max(0, int(math.floor(fy))))
+    x1 = min(img_w - 1, x0 + 1)
+    y1 = min(img_h - 1, y0 + 1)
+    dx = fx - x0
+    dy = fy - y0
+    w00 = (1.0 - dx) * (1.0 - dy)
+    w10 = dx * (1.0 - dy)
+    w01 = (1.0 - dx) * dy
+    w11 = dx * dy
+    r = (
+        float(diffuse_rgb[y0, x0, 0]) * w00 + float(diffuse_rgb[y0, x1, 0]) * w10
+        + float(diffuse_rgb[y1, x0, 0]) * w01 + float(diffuse_rgb[y1, x1, 0]) * w11
+    )
+    g = (
+        float(diffuse_rgb[y0, x0, 1]) * w00 + float(diffuse_rgb[y0, x1, 1]) * w10
+        + float(diffuse_rgb[y1, x0, 1]) * w01 + float(diffuse_rgb[y1, x1, 1]) * w11
+    )
+    b = (
+        float(diffuse_rgb[y0, x0, 2]) * w00 + float(diffuse_rgb[y0, x1, 2]) * w10
+        + float(diffuse_rgb[y1, x0, 2]) * w01 + float(diffuse_rgb[y1, x1, 2]) * w11
+    )
+    return r, g, b
+
+
 @numba.njit(parallel=True, fastmath=True, nogil=True)
 def _bake_texels_kernel(
     tex_pos: np.ndarray,
@@ -304,87 +357,114 @@ def _bake_texels_kernel(
     cand_tris: np.ndarray,
     hi_verts: np.ndarray,
     hi_tris: np.ndarray,
+    hi_fnorm: np.ndarray,
     hi_uvs: np.ndarray,
     hi_tri_uvs: np.ndarray,
     diffuse_rgb: np.ndarray,
+    d_world: float,
     bake_normals: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Project each low-poly texel onto candidate high-poly triangles and sample diffuse + normal."""
+    """
+    Project each low-poly texel onto normal-consistent candidate high-poly triangles,
+    supersample 2x2 sub-texel offsets, and sample diffuse + DirectX tangent-space normal.
+    """
     m = len(tex_pos)
     k = cand_tris.shape[1]
     img_h, img_w = diffuse_rgb.shape[0], diffuse_rgb.shape[1]
     out_rgb = np.empty((m, 3), dtype=np.uint8)
     out_nrm = np.empty((m, 3), dtype=np.uint8)
+    step = 0.25 * d_world
 
     for idx in numba.prange(m):
         px, py, pz = tex_pos[idx, 0], tex_pos[idx, 1], tex_pos[idx, 2]
-        best_d2 = 1e30
-        best_tri = cand_tris[idx, 0]
-        bw0, bw1, bw2 = 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+        nx, ny, nz = tex_norm[idx, 0], tex_norm[idx, 1], tex_norm[idx, 2]
+
+        best_al_d2 = 1e30
+        best_al_tri = -1
+        best_any_d2 = 1e30
+        best_any_tri = cand_tris[idx, 0]
 
         for j in range(k):
             t_id = cand_tris[idx, j]
             i0, i1, i2 = hi_tris[t_id, 0], hi_tris[t_id, 1], hi_tris[t_id, 2]
-            d2, w0, w1, w2 = _closest_bary_on_tri(
+            d2, _, _, _ = _closest_bary_on_tri(
                 px, py, pz,
                 hi_verts[i0, 0], hi_verts[i0, 1], hi_verts[i0, 2],
                 hi_verts[i1, 0], hi_verts[i1, 1], hi_verts[i1, 2],
                 hi_verts[i2, 0], hi_verts[i2, 1], hi_verts[i2, 2],
             )
-            if d2 < best_d2:
-                best_d2 = d2
-                best_tri = t_id
-                bw0, bw1, bw2 = w0, w1, w2
+            if d2 < best_any_d2:
+                best_any_d2 = d2
+                best_any_tri = t_id
+            ndot = hi_fnorm[t_id, 0] * nx + hi_fnorm[t_id, 1] * ny + hi_fnorm[t_id, 2] * nz
+            if ndot > 0.15 and d2 < best_al_d2:
+                best_al_d2 = d2
+                best_al_tri = t_id
+
+        best_tri = best_al_tri if best_al_tri >= 0 else best_any_tri
+        i0, i1, i2 = hi_tris[best_tri, 0], hi_tris[best_tri, 1], hi_tris[best_tri, 2]
+        ax, ay, az = hi_verts[i0, 0], hi_verts[i0, 1], hi_verts[i0, 2]
+        bx, by, bz = hi_verts[i1, 0], hi_verts[i1, 1], hi_verts[i1, 2]
+        cx, cy, cz = hi_verts[i2, 0], hi_verts[i2, 1], hi_verts[i2, 2]
 
         u0_i = hi_tri_uvs[best_tri, 0]
         u1_i = hi_tri_uvs[best_tri, 1]
         u2_i = hi_tri_uvs[best_tri, 2]
-        u = bw0 * hi_uvs[u0_i, 0] + bw1 * hi_uvs[u1_i, 0] + bw2 * hi_uvs[u2_i, 0]
-        v = bw0 * hi_uvs[u0_i, 1] + bw1 * hi_uvs[u1_i, 1] + bw2 * hi_uvs[u2_i, 1]
+        u0x, u0y = hi_uvs[u0_i, 0], hi_uvs[u0_i, 1]
+        u1x, u1y = hi_uvs[u1_i, 0], hi_uvs[u1_i, 1]
+        u2x, u2y = hi_uvs[u2_i, 0], hi_uvs[u2_i, 1]
 
-        u_w = u - math.floor(u)
-        v_w = v - math.floor(v)
-        fx = u_w * (img_w - 1)
-        fy = (1.0 - v_w) * (img_h - 1)
-        x0 = min(img_w - 1, max(0, int(math.floor(fx))))
-        y0 = min(img_h - 1, max(0, int(math.floor(fy))))
-        x1 = min(img_w - 1, x0 + 1)
-        y1 = min(img_h - 1, y0 + 1)
-        dx = fx - x0
-        dy = fy - y0
-        for c in range(3):
-            c00 = float(diffuse_rgb[y0, x0, c])
-            c10 = float(diffuse_rgb[y0, x1, c])
-            c01 = float(diffuse_rgb[y1, x0, c])
-            c11 = float(diffuse_rgb[y1, x1, c])
-            val = (c00 * (1.0 - dx) + c10 * dx) * (1.0 - dy) + (c01 * (1.0 - dx) + c11 * dx) * dy
-            out_rgb[idx, c] = min(255, max(0, int(val + 0.5)))
+        txx, txy, txz = tex_tan[idx, 0], tex_tan[idx, 1], tex_tan[idx, 2]
+        btx, bty, btz = tex_bitan[idx, 0], tex_bitan[idx, 1], tex_bitan[idx, 2]
+
+        r_acc = 0.0
+        g_acc = 0.0
+        b_acc = 0.0
+        for sy in (-1.0, 1.0):
+            for sx in (-1.0, 1.0):
+                spx = px + (sx * txx + sy * btx) * step
+                spy = py + (sx * txy + sy * bty) * step
+                spz = pz + (sx * txz + sy * btz) * step
+                _, w0, w1, w2 = _closest_bary_on_tri(spx, spy, spz, ax, ay, az, bx, by, bz, cx, cy, cz)
+                u = w0 * u0x + w1 * u1x + w2 * u2x
+                v = w0 * u0y + w1 * u1y + w2 * u2y
+                sr, sg, sb = _sample_bilinear_uv(u, v, diffuse_rgb, img_w, img_h)
+                r_acc += sr
+                g_acc += sg
+                b_acc += sb
+
+        out_rgb[idx, 0] = min(255, max(0, int(r_acc * 0.25 + 0.5)))
+        out_rgb[idx, 1] = min(255, max(0, int(g_acc * 0.25 + 0.5)))
+        out_rgb[idx, 2] = min(255, max(0, int(b_acc * 0.25 + 0.5)))
 
         if bake_normals:
-            i0, i1, i2 = hi_tris[best_tri, 0], hi_tris[best_tri, 1], hi_tris[best_tri, 2]
-            e1x = hi_verts[i1, 0] - hi_verts[i0, 0]
-            e1y = hi_verts[i1, 1] - hi_verts[i0, 1]
-            e1z = hi_verts[i1, 2] - hi_verts[i0, 2]
-            e2x = hi_verts[i2, 0] - hi_verts[i0, 0]
-            e2y = hi_verts[i2, 1] - hi_verts[i0, 1]
-            e2z = hi_verts[i2, 2] - hi_verts[i0, 2]
-            hnx = e1y * e2z - e1z * e2y
-            hny = e1z * e2x - e1x * e2z
-            hnz = e1x * e2y - e1y * e2x
-            hl = math.sqrt(hnx * hnx + hny * hny + hnz * hnz) + 1e-8
-            hnx /= hl
-            hny /= hl
-            hnz /= hl
-            if hnx * tex_norm[idx, 0] + hny * tex_norm[idx, 1] + hnz * tex_norm[idx, 2] < 0.0:
+            hnx, hny, hnz = hi_fnorm[best_tri, 0], hi_fnorm[best_tri, 1], hi_fnorm[best_tri, 2]
+            if hnx * nx + hny * ny + hnz * nz < 0.0:
                 hnx, hny, hnz = -hnx, -hny, -hnz
-            tnx = hnx * tex_tan[idx, 0] + hny * tex_tan[idx, 1] + hnz * tex_tan[idx, 2]
-            tny = hnx * tex_bitan[idx, 0] + hny * tex_bitan[idx, 1] + hnz * tex_bitan[idx, 2]
-            tnz = hnx * tex_norm[idx, 0] + hny * tex_norm[idx, 1] + hnz * tex_norm[idx, 2]
+            tnx = hnx * txx + hny * txy + hnz * txz
+            tny = hnx * btx + hny * bty + hnz * btz
+            tnz = hnx * nx + hny * ny + hnz * nz
             out_nrm[idx, 0] = min(255, max(0, int((tnx * 0.5 + 0.5) * 255.0 + 0.5)))
-            out_nrm[idx, 1] = min(255, max(0, int((tny * 0.5 + 0.5) * 255.0 + 0.5)))
+            # DirectX Y- convention for Minecraft Bedrock
+            out_nrm[idx, 1] = min(255, max(0, int((-tny * 0.5 + 0.5) * 255.0 + 0.5)))
             out_nrm[idx, 2] = min(255, max(0, int((max(0.0, tnz) * 0.5 + 0.5) * 255.0 + 0.5)))
 
     return out_rgb, out_nrm
+
+
+def _predilate_source_diffuse(diffuse_rgb: np.ndarray, max_dist_px: float = 2.5) -> np.ndarray:
+    """Dilate valid diffuse borders by 2px into exact `(0,0,0)` gutters to prevent black seam bleed."""
+    non_blk = (diffuse_rgb[..., 0] > 1) | (diffuse_rgb[..., 1] > 1) | (diffuse_rgb[..., 2] > 1)
+    if np.all(non_blk) or not np.any(non_blk):
+        return diffuse_rgb
+    dists, nn_idx = distance_transform_edt(~non_blk, return_distances=True, return_indices=True)
+    fill = (~non_blk) & (dists <= max_dist_px)
+    if not np.any(fill):
+        return diffuse_rgb
+    out = diffuse_rgb.copy()
+    for c in range(3):
+        out[..., c] = np.where(fill, diffuse_rgb[nn_idx[0], nn_idx[1], c], diffuse_rgb[..., c])
+    return out
 
 
 def bake_high_to_low_textures(
@@ -396,15 +476,17 @@ def bake_high_to_low_textures(
     low_mesh: trimesh.Trimesh,
     low_uvs: np.ndarray,
     low_face_uvs: np.ndarray,
-    atlas_res: int = 1024,
+    atlas_res: int = 2048,
     bake_normals: bool = False,
     hi_tree: cKDTree | None = None,
     diffuse_rgb: np.ndarray | None = None,
+    out_aux: dict | None = None,
 ) -> tuple[Image.Image, Image.Image | None]:
-    """Bake high-poly diffuse (and optional tangent-space normal map) onto low-poly UVs."""
+    """Bake high-poly diffuse (with 3D hole inpainting) and optional DirectX normal map onto low UVs."""
     if diffuse_rgb is None:
         with Image.open(diffuse_path) as im:
             diffuse_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    diffuse_clean = _predilate_source_diffuse(diffuse_rgb)
 
     if hi_tree is None:
         hi_centroids = (
@@ -412,16 +494,24 @@ def bake_high_to_low_textures(
         ) * (1.0 / 3.0)
         hi_tree = cKDTree(hi_centroids, leafsize=32)
 
+    e1 = hi_verts[hi_tris[:, 1]] - hi_verts[hi_tris[:, 0]]
+    e2 = hi_verts[hi_tris[:, 2]] - hi_verts[hi_tris[:, 0]]
+    hi_fnorm = np.cross(e1, e2).astype(np.float32)
+    hi_fnorm /= np.maximum(np.linalg.norm(hi_fnorm, axis=1, keepdims=True), 1e-8)
+
     low_verts = low_mesh.vertices.astype(np.float32)
-    low_norms = low_mesh.vertex_normals.astype(np.float32)
+    low_norms = ensure_unit_vertex_normals(low_mesh)
     low_faces = low_mesh.faces.astype(np.int32)
 
     pys, pxs, t_pos, t_norm, t_tan, t_bitan = rasterize_low_uv_chart(
         atlas_res, low_verts, low_norms, low_faces, low_uvs, low_face_uvs
     )
 
-    _, cand_tris = hi_tree.query(t_pos, k=12, workers=-1)
+    _, cand_tris = hi_tree.query(t_pos, k=24, workers=-1)
     cand_tris = np.asarray(cand_tris, dtype=np.int32)
+
+    span = max(float(np.ptp(low_verts, axis=0).max()), 1e-4)
+    d_world = span / max(float(atlas_res) * 0.65, 1.0)
 
     baked_rgb, baked_nrm = _bake_texels_kernel(
         t_pos,
@@ -431,10 +521,16 @@ def bake_high_to_low_textures(
         cand_tris,
         hi_verts,
         hi_tris,
+        hi_fnorm,
         hi_uvs,
         hi_tri_uvs,
-        diffuse_rgb,
+        diffuse_clean,
+        float(d_world),
         bake_normals,
+    )
+
+    baked_rgb, _ = inpaint_black_holes_3d(
+        baked_rgb, pys, pxs, t_pos, t_norm, min_hole_px=12, atlas_res=atlas_res
     )
 
     diff_atlas = np.zeros((atlas_res, atlas_res, 4), dtype=np.uint8)
@@ -447,7 +543,11 @@ def bake_high_to_low_textures(
     if bake_normals:
         nrm_atlas = np.zeros((atlas_res, atlas_res, 4), dtype=np.uint8)
         nrm_atlas[pys, pxs, :3] = baked_nrm
-        nrm_img = dilate_atlas(nrm_atlas, mask)
+        nrm_atlas_dil = np.asarray(dilate_atlas(nrm_atlas, mask).convert("RGB"), dtype=np.uint8)
+        nrm_img = blend_micro_normals_from_diffuse(nrm_atlas_dil, diff_img, mask, strength=0.14, directx_y=True)
+
+    if out_aux is not None:
+        out_aux["mask"] = mask
 
     return diff_img, nrm_img
 
@@ -476,9 +576,9 @@ if __name__ == "__main__":
     parser.add_argument("--fbx-out", type=Path, default=None, help="Optional output reduced .fbx path (+_diffuse.png)")
     parser.add_argument("--geo-id", type=str, default="geometry.fbx_gem_0", help="Bedrock geometry identifier")
     parser.add_argument("--tris", type=int, default=16000, help="Target triangle count (default: 16000)")
-    parser.add_argument("--res", type=int, default=1024, help="Baked texture resolution (default: 1024)")
+    parser.add_argument("--res", type=int, default=2048, help="Baked texture resolution (default: 2048)")
     parser.add_argument("--smooth-iters", type=int, default=1, help="Taubin smoothing passes (default: 1)")
-    parser.add_argument("--bake-normals", action="store_true", help="Also bake tangent-space normal map")
+    parser.add_argument("--bake-normals", action="store_true", help="Also bake DirectX tangent-space normal & MER maps")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -486,15 +586,18 @@ if __name__ == "__main__":
     hi_v, hi_f, hi_uv, hi_fuv = load_fbx_mesh(args.fbx_file)
     low_mesh = decimate_and_clean_fbx(hi_v, hi_f, target_tris=args.tris, smooth_iters=args.smooth_iters)
     low_uv, low_fuv = unwrap_connected_charts(low_mesh, atlas_res=args.res)
+    aux: dict = {}
     diff_img, nrm_img = bake_high_to_low_textures(
         hi_v, hi_f, hi_uv, hi_fuv, diff_path, low_mesh, low_uv, low_fuv,
-        atlas_res=args.res, bake_normals=args.bake_normals,
+        atlas_res=args.res, bake_normals=args.bake_normals, out_aux=aux,
     )
     args.tex_out.parent.mkdir(parents=True, exist_ok=True)
     diff_img.save(args.tex_out, optimize=True)
     if args.bake_normals and nrm_img is not None:
         nrm_path = args.normal_out or args.tex_out.with_name(f"{args.tex_out.stem}_normal.png")
-        nrm_img.save(nrm_path, optimize=True)
+        save_rgb_png(nrm_img, nrm_path)
+        mer_img = build_gem_mer_map(diff_img, aux["mask"], args.fbx_file.stem)
+        save_rgb_png(mer_img, args.tex_out.with_name(f"{args.tex_out.stem}_mer.png"))
     write_fbx_bedrock_geo(low_mesh, low_uv, low_fuv, args.geo_out, args.geo_id, atlas_res=args.res)
     if args.fbx_out is not None:
         write_binary_fbx(low_mesh, low_uv, low_fuv, diff_img, args.fbx_out, normal_img=nrm_img)

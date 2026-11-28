@@ -101,18 +101,23 @@ def main() -> None:
     parser.add_argument(
         "--bake-normals",
         action="store_true",
-        help="Also bake tangent-space normal maps for packs 02 & 04 (off by default)",
+        help="Compatible alias (PBR normal & MER maps are enabled by default for packs 02 & 04)",
+    )
+    parser.add_argument(
+        "--no-pbr",
+        action="store_true",
+        help="Disable PBR normal & MER map baking for packs 02 & 04",
     )
     parser.add_argument(
         "--save-fbx",
         action="store_true",
-        help="Also save reduced .fbx + _diffuse.png copies to gem_files/FBX_Output/ (packs 02 & 04)",
+        help="Also save reduced .fbx + _diffuse.png copies to gem_files/FBX_Reduced/ (packs 02 & 04)",
     )
     parser.add_argument(
         "--fbx-out-dir",
         type=Path,
         default=None,
-        help="Output folder for --save-fbx (default: gem_files/FBX_Output/)",
+        help="Output folder for --save-fbx (default: gem_files/FBX_Reduced/)",
     )
     parser.add_argument("-y", "--yes", action="store_true", help="Non-interactive mode (use default medium quality)")
     args = parser.parse_args()
@@ -151,7 +156,7 @@ def main() -> None:
         and any(p in selected_packs for p in ("02", "04"))
     ):
         try:
-            ans = input("\nSave reduced .fbx + _diffuse.png copies to gem_files/FBX_Output/? [y/N]: ").strip().lower()
+            ans = input("\nSave reduced .fbx + _diffuse.png copies to gem_files/FBX_Reduced/? [y/N]: ").strip().lower()
         except EOFError:
             ans = ""
         save_fbx = ans in ("y", "yes")
@@ -166,6 +171,7 @@ def main() -> None:
                 source_dir=args.source_dir,
                 tiers=chosen_tiers[pid],
                 bake_normals=args.bake_normals,
+                bake_pbr=not args.no_pbr,
                 save_fbx=save_fbx,
                 fbx_out_dir=args.fbx_out_dir,
             )
@@ -177,6 +183,7 @@ def main() -> None:
                 source_dir=args.fbx_dir,
                 tiers=chosen_tiers[pid],
                 bake_normals=args.bake_normals,
+                bake_pbr=not args.no_pbr,
                 save_fbx=save_fbx,
                 fbx_out_dir=args.fbx_out_dir,
             )

@@ -1,14 +1,21 @@
 {
   "format_version": "1.8.0",
   "animations": {
-    "animation.poly_gem.held_and_dropped": {
+    "animation.poly_gem.display": {
       "loop": true,
       "bones": {
         "root": {
-          "scale": 0.45,
+          "scale": "v.disp_scale"
+        },
+        "gem_mesh": {
+          "rotation": [
+            "v.disp_pitch",
+            "v.disp_yaw + v.disp_spin",
+            0
+          ],
           "position": [
             0,
-            3,
+            "v.disp_bob",
             0
           ]
         }
