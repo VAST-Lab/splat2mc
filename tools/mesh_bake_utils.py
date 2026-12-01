@@ -1408,7 +1408,13 @@ def write_bedrock_polymesh_geo(
     verts[:, 1] -= float(verts[:, 1].min()) - 0.15
     center_y = 0.5 * (float(verts[:, 1].min()) + float(verts[:, 1].max()))
 
-    normals = ensure_unit_vertex_normals(mesh)
+    # Convert from right-handed mesh space to Bedrock's left-handed entity model space
+    # (world_x = -model_x, world_y = model_y, world_z = model_z). Negating X on positions
+    # and normals ensures triangles are CCW (front-facing) in Minecraft world space under
+    # Vibrant Visuals / Ray Tracing while keeping the gem un-mirrored and normals outward.
+    verts[:, 0] = -verts[:, 0]
+    normals = ensure_unit_vertex_normals(mesh).copy()
+    normals[:, 0] = -normals[:, 0]
     mesh_positions = [[round(float(v[0]), 4), round(float(v[1]), 4), round(float(v[2]), 4)] for v in verts]
     mesh_normals = [[round(float(n[0]), 4), round(float(n[1]), 4), round(float(n[2]), 4)] for n in normals]
     mesh_uvs = [[round(float(uv[0]), 6), round(float(uv[1]), 6)] for uv in uvs]

@@ -611,7 +611,10 @@ def upgrade_existing_fbx_pack(repo_root: Path, bake_pbr: bool = True) -> list[di
 
         mesh = trimesh.Trimesh(vertices=pos, faces=tris, process=False)
         if len(mesh.faces) > 0 and float(mesh.volume) < 0.0:
-            mesh.invert()
+            # Bedrock entity .geo.json uses left-handed X (-x); un-mirror back to right-handed space.
+            pos = pos.copy()
+            pos[:, 0] = -pos[:, 0]
+            mesh = trimesh.Trimesh(vertices=pos, faces=tris, process=False)
         old_norms = ensure_unit_vertex_normals(mesh)
 
         # 1. Rasterize old UVs & repair exact-black (0,0,0) holes in 3D

@@ -172,11 +172,23 @@ def _assert_single_component_degenerate_quad_pack(
         assert abs(float(piv[1]) - 0.5 * (min_y + max_y)) < 0.05
 
         tris_arr = np.asarray([[poly[0][0], poly[1][0], poly[2][0]] for poly in polys], dtype=np.int32)
-        v0 = pos_arr[tris_arr[:, 0]]
-        v1 = pos_arr[tris_arr[:, 1]]
-        v2 = pos_arr[tris_arr[:, 2]]
-        signed_vol = float(np.sum(np.cross(v1 - v0, v2 - v0) * v0)) / 6.0
-        assert signed_vol > 0.0, f"Variant {i} has inverted/inside-out winding (signed_vol={signed_vol:.3f})"
+        # Bedrock entity model space is left-handed (world_x = -model_x), so world-space
+        # CCW front-facing triangles have negative signed volume in raw .geo.json coordinates.
+        world_pos = pos_arr.copy()
+        world_pos[:, 0] = -world_pos[:, 0]
+        v0 = world_pos[tris_arr[:, 0]]
+        v1 = world_pos[tris_arr[:, 1]]
+        v2 = world_pos[tris_arr[:, 2]]
+        world_signed_vol = float(np.sum(np.cross(v1 - v0, v2 - v0) * v0)) / 6.0
+        assert world_signed_vol > 0.0, (
+            f"Variant {i} has inverted/inside-out world-space winding (world_signed_vol={world_signed_vol:.3f})"
+        )
+        nrm_arr = np.asarray(pm["normals"], dtype=np.float64)
+        rad = pos_arr - pos_arr.mean(axis=0)
+        rad /= np.maximum(np.linalg.norm(rad, axis=1, keepdims=True), 1e-8)
+        assert float(np.mean(np.sum(nrm_arr * rad, axis=1))) > 0.0, (
+            f"Variant {i} vertex normals point inward"
+        )
 
         # Positive UV winding & packing coverage check
         uvs_arr = np.asarray(pm["uvs"], dtype=np.float64)
@@ -378,6 +390,16 @@ def test_interactive_pack_and_tier_selectors(tmp_path):
     mu0, mu1, mu2 = m_uvs[m_fuv[:, 0]], m_uvs[m_fuv[:, 1]], m_uvs[m_fuv[:, 2]]
     m_det = 0.5 * ((mu1[:, 0] - mu0[:, 0]) * (mu2[:, 1] - mu0[:, 1]) - (mu1[:, 1] - mu0[:, 1]) * (mu2[:, 0] - mu0[:, 0]))
     assert int(np.sum(m_det <= 0.0)) == 0
+    m_pos = np.asarray(micro_pm["positions"], dtype=np.float64)
+    m_nrm = np.asarray(micro_pm["normals"], dtype=np.float64)
+    m_tris = np.asarray([[p[0][0], p[1][0], p[2][0]] for p in micro_pm["polys"]], dtype=np.int32)
+    m_wpos = m_pos.copy()
+    m_wpos[:, 0] = -m_wpos[:, 0]
+    m_wvol = float(np.sum(np.cross(m_wpos[m_tris[:, 1]] - m_wpos[m_tris[:, 0]], m_wpos[m_tris[:, 2]] - m_wpos[m_tris[:, 0]]) * m_wpos[m_tris[:, 0]])) / 6.0
+    assert m_wvol > 0.0
+    m_rad = m_pos - m_pos.mean(axis=0)
+    m_rad /= np.maximum(np.linalg.norm(m_rad, axis=1, keepdims=True), 1e-8)
+    assert float(np.mean(np.sum(m_nrm * m_rad, axis=1))) > 0.0
 
     img = Image.new("RGBA", (128, 128), (10, 180, 220, 255))
     fbx_p, png_p = write_binary_fbx(box, b_uv, b_fuv, img, tmp_path / "gem_test.fbx")
